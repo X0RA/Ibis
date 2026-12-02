@@ -1,0 +1,56 @@
+import { ScrollView } from "std-widgets.slint";
+import { ToolButton } from "tool-button.slint";
+import { Icons } from "../icons.slint";
+import { Theme } from "../theme.slint";
+export component Choice inherits Rectangle {
+    in property <[string]> model;
+    in-out property <int> current-index;
+    in property <string> label;
+    in property <image> icon;
+    in property <string> suffix;
+    in property <bool> active;
+    in property <bool> flexible: false;
+    in property <length> popup-min-width: 210px;
+    callback selected(int);
+    private property <int> cursor;
+    private property <string> current-text: root.current-index >= 0 && root.current-index < root.model.length ? root.model[root.current-index] : "";
+    private property <length> menu-height:min(root.model.length * 32px,320px);
+    private property <length> menu-y;
+    function reveal-cursor() {
+        root.menu-y=-clamp(root.cursor * 32px - (root.menu-height - 32px)/2,0px,max(0px,root.model.length * 32px - root.menu-height));
+    }
+    height:28px;
+    min-width: root.flexible ? 84px : button.min-width;
+    preferred-width: root.flexible ? min(button.min-width, 180px) : button.min-width;
+    horizontal-stretch: root.flexible ? 1 : 0;
+    forward-focus:button;
+    accessible-role:combobox;accessible-label:root.label;accessible-value:root.current-text + root.suffix;
+    function choose(index:int){root.current-index=index;root.selected(index);popup.close();}
+    button := ToolButton { width:parent.width;height:parent.height;chip:true;active:root.active;icon:root.icon;right-inset:24px;text:root.current-text+root.suffix;align-left:true;clicked=>{root.cursor=clamp(root.current-index, 0, max(0, root.model.length - 1));root.reveal-cursor();popup.show();} }
+    Image { x:parent.width - 18px;y:8px;width:12px;height:12px;source:Icons.chevron;colorize:Theme.muted; }
+    popup := PopupWindow {
+        y:root.height + 4px;width:max(root.width,root.popup-min-width);height:root.menu-height + 8px;
+        forward-focus:menu-focus;
+        Rectangle { background:Theme.raised;border-radius:6px;border-width:1px;border-color:Theme.control-border; }
+        menu-focus := FocusScope {
+            key-pressed(event)=>{
+                if event.text==Key.UpArrow {root.cursor=max(0,root.cursor - 1);root.reveal-cursor();return accept;}
+                if event.text==Key.DownArrow {root.cursor=min(root.model.length - 1,root.cursor + 1);root.reveal-cursor();return accept;}
+                if event.text==Key.Return {root.choose(root.cursor);return accept;}
+                if event.text==Key.Escape {popup.close();return accept;}
+                return reject;
+            }
+            menu-scroll := ScrollView {
+                x:4px;y:4px;width:parent.width - 8px;height:parent.height - 8px;
+                horizontal-scrollbar-policy:always-off;
+                content-width:self.visible-width;content-height:root.model.length * 32px;
+                content-y <=> root.menu-y;
+                for option[index] in root.model: ToolButton {
+                    x:0px;y:index * 32px;width:menu-scroll.visible-width;
+                    text:option;height:32px;active:index==root.cursor;align-left:true;
+                    clicked=>{root.choose(index);}
+                }
+            }
+        }
+    }
+}

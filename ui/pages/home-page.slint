@@ -1,0 +1,233 @@
+import { Icons } from "../icons.slint";
+import { Theme } from "../theme.slint";
+import { ToolButton } from "../components/tool-button.slint";
+
+component HomeActionCard inherits Rectangle {
+    in property <string> title;
+    in property <string> description;
+    in property <image> icon;
+    in property <bool> accent-icon;
+    in property <bool> enabled: true;
+    out property <length> content-height: card-body.preferred-height;
+    callback clicked();
+
+    min-height: max(156px, card-body.preferred-height);
+    preferred-height: self.min-height;
+    background: touch.has-hover && root.enabled ? Theme.hover : Theme.surface;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: focus.has-focus ? Theme.accent : touch.has-hover && root.enabled ? Theme.control-border : Theme.border;
+    opacity: root.enabled ? 1.0 : 0.6;
+    accessible-role: button;
+    accessible-label: root.title;
+    accessible-enabled: root.enabled;
+    forward-focus: focus;
+
+    card-body := VerticalLayout {
+        padding: 22px;
+        spacing: 12px;
+        alignment: start;
+        Rectangle {
+            width: 40px;
+            height: 40px;
+            border-radius: 8px;
+            background: root.accent-icon ? Theme.selected : Theme.raised;
+            border-width: 1px;
+            border-color: root.accent-icon ? Theme.selected-border : Theme.control-border;
+            Image {
+                x: 10px;
+                y: 10px;
+                width: 20px;
+                height: 20px;
+                source: root.icon;
+                colorize: root.accent-icon ? Theme.accent : Theme.foreground;
+                image-fit: contain;
+            }
+        }
+        VerticalLayout {
+            spacing: 6px;
+            Text {
+                text: root.title;
+                color: Theme.foreground;
+                font-size: 15px;
+                font-weight: 600;
+            }
+            Text {
+                text: root.description;
+                color: Theme.secondary;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+export component HomePage inherits Rectangle {
+    in property <bool> import-supported: true;
+    in property <bool> has-library: false;
+    in property <string> current-folder;
+    in property <string> status;
+    callback view-folder();
+    callback resume-library();
+    callback open-import();
+    callback open-settings();
+
+    background: Theme.background;
+    private property <bool> stacked: root.width < 680px;
+    forward-focus: keys;
+    public function focus-content() { keys.focus(); }
+
+    keys := FocusScope {
+        width: 0px;
+        height: 0px;
+        key-pressed(event) => {
+            if event.text == "o" || event.text == "O" {
+                root.view-folder();
+                return accept;
+            }
+            if event.text == "i" || event.text == "I" {
+                root.open-import();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    VerticalLayout {
+        spacing: 0px;
+        Rectangle {
+            height: 34px;
+            background: Theme.toolbar;
+            HorizontalLayout {
+                y: 5px;
+                height: 24px;
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 4px;
+                if root.has-library: ToolButton {
+                    text: "Return to library";
+                    icon: Icons.back;
+                    height: 24px;
+                    clicked => { root.resume-library(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                ToolButton {
+                    text: "Settings";
+                    icon: Icons.settings;
+                    height: 24px;
+                    clicked => { root.open-settings(); }
+                }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border; }
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+            VerticalLayout {
+                x: (parent.width - self.width) / 2;
+                y: max(32px, (parent.height - self.preferred-height) / 2 - 20px);
+                width: min(640px, parent.width - 48px);
+                height: self.preferred-height;
+                spacing: 28px;
+
+                HorizontalLayout {
+                    spacing: 16px;
+                    Rectangle {
+                        width: 52px;
+                        Image {
+                            y: (parent.height - self.height) / 2;
+                            width: 52px;
+                            height: 52px;
+                            source: @image-url("../assets/appicon.png");
+                            image-fit: contain;
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        spacing: 4px;
+                        alignment: center;
+                        Text {
+                            text: "ibis";
+                            color: Theme.foreground;
+                            font-size: 24px;
+                            font-weight: 600;
+                        }
+                        Text {
+                            text: "Fast photo and video viewer with RAW support and device import";
+                            color: Theme.muted;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                if !root.stacked: HorizontalLayout {
+                    width: parent.width;
+                    spacing: 14px;
+                    view-card := HomeActionCard {
+                        width: (parent.width - 14px) / 2;
+                        height: max(156px, max(self.content-height, import-card.content-height));
+                        title: "View folder";
+                        description: "Open a folder on your computer to browse, inspect RAWs, play videos, and cull shoots.";
+                        icon: Icons.folder;
+                        accent-icon: true;
+                        clicked => { root.view-folder(); }
+                    }
+                    import-card := HomeActionCard {
+                        width: (parent.width - 14px) / 2;
+                        height: max(156px, max(view-card.content-height, self.content-height));
+                        title: "Import from device";
+                        description: root.import-supported
+                            ? "Browse connected cameras, iPhones, or USB drives and copy selected files to a folder."
+                            : "Device import is currently available on Linux.";
+                        icon: Icons.import-device;
+                        clicked => { root.open-import(); }
+                    }
+                }
+                if root.stacked: VerticalLayout {
+                    width: parent.width;
+                    spacing: 12px;
+                    HomeActionCard {
+                        title: "View folder";
+                        description: "Open a folder on your computer to browse, inspect RAWs, play videos, and cull shoots.";
+                        icon: Icons.folder;
+                        accent-icon: true;
+                        clicked => { root.view-folder(); }
+                    }
+                    HomeActionCard {
+                        title: "Import from device";
+                        description: root.import-supported
+                            ? "Browse connected cameras, iPhones, or USB drives and copy selected files to a folder."
+                            : "Device import is currently available on Linux.";
+                        icon: Icons.import-device;
+                        clicked => { root.open-import(); }
+                    }
+                }
+
+                if root.status != "": Text {
+                    text: root.status;
+                    color: Theme.secondary;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}

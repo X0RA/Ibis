@@ -1,0 +1,90 @@
+import "../assets/fonts/Inter.ttf";
+import { OrganizeModal } from "../pages/library/organize-modal.slint";
+import { UndoOrganizeModal } from "../pages/library/undo-organize-modal.slint";
+import { Theme } from "../theme.slint";
+
+export component OrganizeModalPreview inherits Window {
+    default-font-family: "Inter";
+    title: "Organize Modal Preview";
+    width: 1200px;
+    height: 680px;
+    background: Theme.background;
+
+    // Left: OrganizeModal (setup phase)
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 640px;
+        height: parent.height;
+        background: Theme.canvas;
+
+        OrganizeModal {
+            phase: 1;
+            selected-count: 142;
+            action-mode: 0;
+            destination: "/Users/alex/Pictures/Organized";
+            primary-axis: 1;
+            secondary-axis: 3;
+            date-format: 1;
+            include-pairs: true;
+            collision-policy: 0;
+            remove-empty-dirs: true;
+            preview-summary: "142 files (1.8 GB) → 8 subfolders";
+            preview-examples: [
+                "IMG_0412.JPG → 2026/11/Photos/IMG_0412.JPG",
+                "IMG_0412.RAF → 2026/11/Photos/IMG_0412.RAF",
+                "CLIP_009.MOV → 2026/11/Videos/CLIP_009.MOV",
+            ];
+        }
+    }
+
+    // Divider
+    Rectangle {
+        x: 640px;
+        y: 0px;
+        width: 1px;
+        height: parent.height;
+        background: Theme.border;
+    }
+
+    // Right top: UndoOrganizeModal (Move)
+    Rectangle {
+        x: 641px;
+        y: 0px;
+        width: parent.width - 641px;
+        height: parent.height / 2;
+        background: Theme.canvas;
+
+        UndoOrganizeModal {
+            is-copy: false;
+            file-count: 142;
+            destination: "/Users/alex/Pictures/Organized";
+            detail: "142 files moved into 8 subfolders";
+        }
+    }
+
+    // Horizontal divider
+    Rectangle {
+        x: 641px;
+        y: parent.height / 2;
+        width: parent.width - 641px;
+        height: 1px;
+        background: Theme.border;
+    }
+
+    // Right bottom: UndoOrganizeModal (Copy)
+    Rectangle {
+        x: 641px;
+        y: parent.height / 2 + 1px;
+        width: parent.width - 641px;
+        height: parent.height / 2 - 1px;
+        background: Theme.canvas;
+
+        UndoOrganizeModal {
+            is-copy: true;
+            file-count: 24;
+            destination: "/Volumes/Archive/2026";
+            detail: "24 files copied into 3 subfolders";
+        }
+    }
+}

@@ -1,0 +1,658 @@
+import { ListView, ProgressIndicator } from "std-widgets.slint";
+import { Icons } from "../../icons.slint";
+import { Theme } from "../../theme.slint";
+import { Choice } from "../../components/choice.slint";
+import { DateField } from "../../components/date-field.slint";
+import { Field } from "../../components/field.slint";
+import { ImportDialogs } from "import-dialogs.slint";
+import { ImportTile } from "import-tile.slint";
+import { SegmentedControl } from "../../components/segmented-control.slint";
+import { SourceAppSelect } from "source-app-select.slint";
+import { ToolButton, Separator } from "../../components/tool-button.slint";
+import { ImportMediaRow, SourceAppChoice } from "import-types.slint";
+
+export component ImportBrowserPage inherits Rectangle {
+    in property <string> device-name;
+    in property <[ImportMediaRow]> media-rows;
+    in property <bool> loading;
+    in property <bool> opening;
+    in property <string> scan-status: "Connecting to device…";
+    in property <float> download-progress;
+    in property <bool> download-total-known;
+    in property <string> download-details;
+    in property <string> media-error;
+    in property <string> filter-error;
+    in property <string> open-status;
+    in property <int> total-count;
+    in property <bool> phone-browser;
+    in property <bool> show-hidden-gallery: true;
+    in property <int> unclassified-count;
+    in-out property <int> gallery-filter;
+    in property <int> match-count;
+    in property <int> selected-count;
+    in property <int> page-number: 1;
+    in property <int> page-count: 1;
+    out property <int> columns: max(2, min(6, floor((self.width - 40px) / 210px)));
+
+    in-out property <string> search;
+    in-out property <string> date-from;
+    in-out property <string> date-to;
+    in-out property <string> size-min;
+    in-out property <string> size-max;
+    in-out property <int> kind-filter;
+    in-out property <int> sort-order;
+    in-out property <int> capture-filter;
+    in-out property <int> origin-filter;
+    in-out property <string> camera-filter;
+    in-out property <string> source-app-filter;
+    in-out property <string> source-app-label;
+    in property <[SourceAppChoice]> source-app-options;
+    in-out property <bool> show-filters: false;
+
+    // Import setup modal state
+    in-out property <bool> import-setup-open;
+    in property <string> import-dest;
+    in-out property <int> import-subfolder-mode;
+    in property <string> import-example-path;
+
+    // Active batch import progress state
+    in property <bool> importing;
+    in property <int> import-file-index;
+    in property <int> import-file-total;
+    in property <string> import-current-name;
+    in property <float> import-progress;
+    in property <string> import-details;
+
+    // Filename conflict prompt state
+    in property <bool> conflict-open;
+    in property <string> conflict-file-name;
+    in property <string> conflict-target-path;
+    in property <string> conflict-renamed-name;
+    in property <string> conflict-sizes;
+    in property <int> conflict-remaining;
+    in-out property <bool> conflict-remember;
+
+    // Post-import completion modal state
+    in property <bool> summary-open;
+    in property <bool> summary-cancelled;
+    in property <string> summary-destination;
+    in property <int> summary-copied;
+    in property <int> summary-renamed;
+    in property <int> summary-skipped;
+    in property <int> summary-failed;
+    in property <string> summary-error;
+
+    callback back-requested();
+    callback open-settings();
+    callback apply-filters();
+    callback source-app-search(string);
+    callback page-requested(int);
+    callback columns-changed();
+    callback toggle-selected(string, bool);
+    callback select-all();
+    callback clear-selection();
+    callback open-media(string);
+    callback open-selected();
+    callback cancel-open();
+
+    callback open-import-setup();
+    callback choose-import-dest();
+    callback subfolder-mode-changed(int);
+    callback start-import();
+    callback cancel-import();
+    callback resolve-conflict(bool, bool); // (rename: bool, apply-to-all: bool)
+    callback summary-back();
+    callback summary-open-folder();
+
+    changed columns => { root.columns-changed(); }
+    background: Theme.background;
+    private property <bool> modal-open: root.import-setup-open || root.importing || root.conflict-open || root.summary-open;
+    private property <bool> narrow-filters: root.width < 880px;
+    forward-focus: keys;
+    public function focus-content() { keys.focus(); }
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                if root.import-setup-open {
+                    root.import-setup-open = false;
+                    return accept;
+                }
+                if root.summary-open {
+                    root.summary-back();
+                    return accept;
+                }
+                if !root.importing && !root.conflict-open {
+                    root.back-requested();
+                    return accept;
+                }
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            spacing: 0px;
+            // Top bar matching LibraryPage
+            Rectangle {
+                height: 34px;
+                background: Theme.toolbar;
+                HorizontalLayout {
+                    y: 5px;
+                    height: 24px;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 6px;
+                    ToolButton {
+                        text: "Devices";
+                        label: "Devices";
+                        icon: Icons.back;
+                        height: 24px;
+                        enabled: !root.importing;
+                        clicked => { root.back-requested(); }
+                    }
+                    Separator { }
+                    Text {
+                        min-width: 0px;
+                        text: root.device-name;
+                        color: Theme.foreground;
+                        font-size: 12px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                    Text {
+                        text: root.loading ? "Reading files… " + root.total-count : root.match-count + " / " + root.total-count + " files";
+                        color: Theme.muted;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                    Separator { }
+                    ToolButton {
+                        text: "Settings";
+                        label: "Settings";
+                        icon: Icons.settings;
+                        icon-only: root.width < 680px;
+                        height: 24px;
+                        enabled: !root.importing;
+                        clicked => { root.open-settings(); }
+                    }
+                }
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border; }
+            }
+
+            // Search, sort, and filters bar
+            Rectangle {
+                height: 46px;
+                HorizontalLayout {
+                    y: 9px;
+                    height: 28px;
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    spacing: 6px;
+                    Field {
+                        min-width: 80px;
+                        horizontal-stretch: 1;
+                        text <=> root.search;
+                        placeholder: "Search filenames…";
+                        accepted => { root.apply-filters(); }
+                    }
+                    SegmentedControl {
+                        options: ["All", "Photos", "Videos"];
+                        current-index <=> root.kind-filter;
+                        selected(_) => { root.apply-filters(); }
+                    }
+                    Choice {
+                        label: "Sort order";
+                        model: ["Newest first", "Oldest first", "Largest first", "Smallest first", "Filename"];
+                        current-index <=> root.sort-order;
+                        selected(_) => { root.apply-filters(); }
+                    }
+                    ToolButton {
+                        text: "Filters";
+                        label: "Filters";
+                        icon: Icons.filter;
+                        icon-only: root.width < 720px;
+                        chip: true;
+                        active: root.show-filters;
+                        clicked => { root.show-filters = !root.show-filters; }
+                    }
+                }
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border; }
+            }
+
+            // Expandable filter drawer
+            if root.show-filters: Rectangle {
+                background: Theme.surface;
+                height: filter-drawer.preferred-height + 1px;
+                filter-drawer := VerticalLayout {
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    padding-top: 12px;
+                    padding-bottom: 12px;
+                    spacing: 8px;
+                    if !root.narrow-filters: HorizontalLayout {
+                        spacing: 14px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            Text { text: "Modified date"; width: 88px; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                            DateField { horizontal-stretch: 1; text <=> root.date-from; placeholder: "From date"; }
+                            DateField { horizontal-stretch: 1; text <=> root.date-to; placeholder: "To date"; align-right: true; }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            Text { text: "Size (MB)"; width: 76px; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                            Field { horizontal-stretch: 1; text <=> root.size-min; placeholder: "Min"; accepted => { root.apply-filters(); } }
+                            Field { horizontal-stretch: 1; text <=> root.size-max; placeholder: "Max"; accepted => { root.apply-filters(); } }
+                        }
+                    }
+                    if root.narrow-filters: VerticalLayout {
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Text { text: "Modified date"; width: 88px; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                            DateField { horizontal-stretch: 1; text <=> root.date-from; placeholder: "From date"; }
+                            DateField { horizontal-stretch: 1; text <=> root.date-to; placeholder: "To date"; align-right: true; }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Text { text: "Size (MB)"; width: 88px; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                            Field { horizontal-stretch: 1; text <=> root.size-min; placeholder: "Min"; accepted => { root.apply-filters(); } }
+                            Field { horizontal-stretch: 1; text <=> root.size-max; placeholder: "Max"; accepted => { root.apply-filters(); } }
+                        }
+                    }
+                    if root.phone-browser: VerticalLayout {
+                        spacing: 8px;
+                        if !root.narrow-filters: HorizontalLayout {
+                            spacing: 14px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                Text { text: "Capture type"; width: 88px; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                                Choice {
+                                    horizontal-stretch: 1;
+                                    label: "Capture type";
+                                    model: ["All captures", "Camera captures", "Screenshots", "Screen recordings", "Other / unknown"];
+                                    current-index <=> root.capture-filter;
+                                    active: root.capture-filter != 0;
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                Text { text: "Origin"; width: 76px; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                                Choice {
+                                    horizontal-stretch: 1;
+                                    label: "Origin";
+                                    model: ["All origins", "Native camera", "Imported / saved", "Unknown origin"];
+                                    current-index <=> root.origin-filter;
+                                    active: root.origin-filter != 0;
+                                }
+                            }
+                        }
+                        if root.narrow-filters: VerticalLayout {
+                            spacing: 8px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Text { text: "Capture type"; width: 88px; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                                Choice {
+                                    horizontal-stretch: 1;
+                                    label: "Capture type";
+                                    model: ["All captures", "Camera captures", "Screenshots", "Screen recordings", "Other / unknown"];
+                                    current-index <=> root.capture-filter;
+                                    active: root.capture-filter != 0;
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Text { text: "Origin"; width: 88px; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                                Choice {
+                                    horizontal-stretch: 1;
+                                    label: "Origin";
+                                    model: ["All origins", "Native camera", "Imported / saved", "Unknown origin"];
+                                    current-index <=> root.origin-filter;
+                                    active: root.origin-filter != 0;
+                                }
+                            }
+                        }
+                        if !root.narrow-filters: HorizontalLayout {
+                            spacing: 14px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                Text { text: "Camera"; width: 88px; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                                Field {
+                                    horizontal-stretch: 1;
+                                    text <=> root.camera-filter;
+                                    placeholder: "Make or model, e.g. Fujifilm";
+                                    accepted => { root.apply-filters(); }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                Text { text: "Source app"; width: 76px; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                                SourceAppSelect {
+                                    horizontal-stretch: 1;
+                                    options: root.source-app-options;
+                                    selected-id <=> root.source-app-filter;
+                                    selected-label <=> root.source-app-label;
+                                    search(query) => { root.source-app-search(query); }
+                                }
+                            }
+                        }
+                        if root.narrow-filters: VerticalLayout {
+                            spacing: 8px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Text { text: "Camera"; width: 88px; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                                Field {
+                                    horizontal-stretch: 1;
+                                    text <=> root.camera-filter;
+                                    placeholder: "Make or model, e.g. Fujifilm";
+                                    accepted => { root.apply-filters(); }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Text { text: "Source app"; width: 88px; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                                SourceAppSelect {
+                                    horizontal-stretch: 1;
+                                    options: root.source-app-options;
+                                    selected-id <=> root.source-app-filter;
+                                    selected-label <=> root.source-app-label;
+                                    search(query) => { root.source-app-search(query); }
+                                }
+                            }
+                        }
+                        Text {
+                            text: "Origin is an estimate. Source app is the app that added the file, not necessarily the app shown on screen.";
+                            color: Theme.muted;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        if root.filter-error != "": Text {
+                            text: root.filter-error;
+                            color: Theme.danger;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        if root.filter-error == "": Rectangle { horizontal-stretch: 1; }
+                        ToolButton {
+                            text: "Reset";
+                            clicked => {
+                                root.search = "";
+                                root.date-from = "";
+                                root.date-to = "";
+                                root.size-min = "";
+                                root.size-max = "";
+                                root.kind-filter = 0;
+                                root.sort-order = 0;
+                                root.capture-filter = 0;
+                                root.origin-filter = 0;
+                                root.camera-filter = "";
+                                root.source-app-filter = "";
+                                root.source-app-label = "";
+                                root.apply-filters();
+                            }
+                        }
+                        ToolButton {
+                            text: "Apply filters";
+                            primary: true;
+                            chip: true;
+                            clicked => { root.apply-filters(); }
+                        }
+                    }
+                }
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border; }
+            }
+
+            // iPhone Library / Hidden gallery selector & selection action bar
+            Rectangle {
+                height: 44px;
+                background: Theme.background;
+                HorizontalLayout {
+                    y: 8px;
+                    height: 28px;
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    spacing: 8px;
+                    if root.phone-browser && root.show-hidden-gallery: SegmentedControl {
+                        options: ["Library", "Hidden"];
+                        current-index <=> root.gallery-filter;
+                        selected(_) => {
+                            gallery.content-y = 0px;
+                            root.apply-filters();
+                        }
+                    }
+                    if root.phone-browser && root.show-hidden-gallery: Separator { }
+                    Text {
+                        text: root.selected-count + " selected";
+                        color: root.selected-count > 0 ? Theme.foreground : Theme.muted;
+                        font-size: 12px;
+                        font-weight: root.selected-count > 0 ? 600 : 400;
+                        vertical-alignment: center;
+                    }
+                    if root.phone-browser && root.unclassified-count > 0 && root.width >= 760px: Text {
+                        text: "· " + root.unclassified-count + " withheld";
+                        color: Theme.muted;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    ToolButton {
+                        text: root.width < 760px ? "Select all" : "Select filtered";
+                        label: "Select filtered";
+                        chip: true;
+                        enabled: root.match-count > 0 && !root.loading && !root.importing;
+                        clicked => { root.select-all(); }
+                    }
+                    ToolButton {
+                        text: "Clear";
+                        chip: true;
+                        enabled: root.selected-count > 0 && !root.importing;
+                        clicked => { root.clear-selection(); }
+                    }
+                    ToolButton {
+                        text: "Preview";
+                        chip: true;
+                        enabled: root.selected-count == 1 && !root.opening && !root.importing;
+                        clicked => { root.open-selected(); }
+                    }
+                    ToolButton {
+                        text: root.selected-count > 0 ? "Import " + root.selected-count + "…" : "Import…";
+                        icon: Icons.import-device;
+                        primary: true;
+                        chip: true;
+                        enabled: root.selected-count > 0 && !root.importing && !root.opening;
+                        clicked => { root.open-import-setup(); }
+                    }
+                }
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border; }
+            }
+
+            // Scan progress strip
+            if root.loading: Rectangle {
+                height: 36px;
+                background: Theme.surface;
+                VerticalLayout {
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    spacing: 4px;
+                    Text { text: root.scan-status; color: Theme.secondary; font-size: 11px; overflow: elide; }
+                    ProgressIndicator { indeterminate: true; height: 4px; }
+                }
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border; }
+            }
+
+            // Grid area
+            Rectangle {
+                vertical-stretch: 1;
+                gallery := ListView {
+                    x: 20px;
+                    y: 12px;
+                    width: parent.width - 40px;
+                    height: parent.height - 16px;
+                    horizontal-scrollbar-policy: always-off;
+                    for row in root.media-rows: Rectangle {
+                        height: 224px;
+                        HorizontalLayout {
+                            spacing: 12px;
+                            alignment: start;
+                            for item in row.items: ImportTile {
+                                width: (gallery.visible-width - (root.columns - 1) * 12px) / root.columns;
+                                item: item;
+                                toggle(shift) => { root.toggle-selected(item.id, shift); }
+                                open => { root.open-media(item.id); }
+                            }
+                        }
+                    }
+                }
+                if root.match-count == 0: Text {
+                    text: root.loading ? "Reading device metadata…" : root.total-count == 0 ? "No photos or videos found." : "No files match these filters.";
+                    color: Theme.muted;
+                    font-size: 13px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            // Single-file preview download status strip
+            if root.open-status != "": Rectangle {
+                height: root.opening ? 58px : 32px;
+                background: Theme.surface;
+                Rectangle { y: 0px; height: 1px; background: Theme.border; }
+                VerticalLayout {
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    spacing: 4px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: root.open-status; color: Theme.secondary; font-size: 12px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                        if root.opening && root.download-details != "": Text { text: root.download-details; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
+                        if root.opening: ToolButton { text: "Cancel"; chip: true; height: 22px; clicked => { root.cancel-open(); } }
+                    }
+                    if root.opening: ProgressIndicator {
+                        height: 4px;
+                        indeterminate: !root.download-total-known;
+                        progress: root.download-progress;
+                    }
+                }
+            }
+
+            if root.media-error != "": Rectangle {
+                height: 30px;
+                background: Theme.surface;
+                Rectangle { y: 0px; height: 1px; background: Theme.border; }
+                Text {
+                    x: 20px;
+                    width: parent.width - 40px;
+                    height: parent.height;
+                    text: root.media-error;
+                    color: Theme.danger;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+
+            // Bottom footer / pagination bar
+            Rectangle {
+                height: 34px;
+                background: Theme.toolbar;
+                Rectangle { y: 0px; height: 1px; background: Theme.border; }
+                HorizontalLayout {
+                    y: 3px;
+                    height: 28px;
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    spacing: 8px;
+                    Text {
+                        min-width: 0px;
+                        horizontal-stretch: 1;
+                        text: "Click to select · Double-click to preview in ibis";
+                        color: Theme.muted;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    ToolButton {
+                        icon: Icons.left;
+                        icon-only: true;
+                        label: "Previous page";
+                        enabled: root.page-number > 1;
+                        clicked => { gallery.content-y = 0px; root.page-requested(-1); }
+                    }
+                    Text {
+                        text: root.page-number + " / " + root.page-count;
+                        color: Theme.secondary;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                    ToolButton {
+                        icon: Icons.right;
+                        icon-only: true;
+                        label: "Next page";
+                        enabled: root.page-number < root.page-count;
+                        clicked => { gallery.content-y = 0px; root.page-requested(1); }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.modal-open: ImportDialogs {
+        z: 20;
+        width: root.width;
+        height: root.height;
+        selected-count: root.selected-count;
+        import-setup-open <=> root.import-setup-open;
+        import-dest: root.import-dest;
+        import-subfolder-mode <=> root.import-subfolder-mode;
+        import-example-path: root.import-example-path;
+        importing: root.importing;
+        import-file-index: root.import-file-index;
+        import-file-total: root.import-file-total;
+        import-current-name: root.import-current-name;
+        import-progress: root.import-progress;
+        import-details: root.import-details;
+        conflict-open: root.conflict-open;
+        conflict-file-name: root.conflict-file-name;
+        conflict-target-path: root.conflict-target-path;
+        conflict-renamed-name: root.conflict-renamed-name;
+        conflict-sizes: root.conflict-sizes;
+        conflict-remaining: root.conflict-remaining;
+        conflict-remember <=> root.conflict-remember;
+        summary-open: root.summary-open;
+        summary-cancelled: root.summary-cancelled;
+        summary-destination: root.summary-destination;
+        summary-copied: root.summary-copied;
+        summary-renamed: root.summary-renamed;
+        summary-skipped: root.summary-skipped;
+        summary-failed: root.summary-failed;
+        summary-error: root.summary-error;
+        choose-import-dest => { root.choose-import-dest(); }
+        subfolder-mode-changed(idx) => { root.subfolder-mode-changed(idx); }
+        start-import => { root.start-import(); }
+        cancel-import => { root.cancel-import(); }
+        resolve-conflict(rename, all) => { root.resolve-conflict(rename, all); }
+        summary-back => { root.summary-back(); }
+        summary-open-folder => { root.summary-open-folder(); }
+    }
+}

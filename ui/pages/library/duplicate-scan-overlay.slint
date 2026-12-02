@@ -1,0 +1,99 @@
+import { ProgressIndicator } from "std-widgets.slint";
+import { ToolButton } from "../../components/tool-button.slint";
+import { Icons } from "../../icons.slint";
+import { Theme } from "../../theme.slint";
+
+export component DuplicateScanOverlay inherits Rectangle {
+    in property <string> stage-label;
+    in property <int> completed;
+    in property <int> total;
+    in property <float> progress;
+    callback cancel();
+
+    private property <float> clamped-progress: clamp(root.progress, 0, 1);
+
+    background: #060607b8;
+
+    TouchArea {}
+
+    Rectangle {
+        width: min(380px, max(240px, root.width - 40px));
+        height: card-body.preferred-height;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        background: Theme.surface;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Theme.control-border;
+
+        card-body := VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                Rectangle {
+                    width: 16px;
+                    height: 20px;
+                    horizontal-stretch: 0;
+                    Image {
+                        y: (parent.height - 16px) / 2;
+                        width: 16px;
+                        height: 16px;
+                        source: Icons.layers;
+                        colorize: #e5a95c;
+                        image-fit: contain;
+                    }
+                }
+                Text {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    text: "Finding exact duplicates";
+                    color: Theme.foreground;
+                    font-size: 14px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    text: root.stage-label != "" ? root.stage-label : "Scanning files…";
+                    color: Theme.secondary;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if root.total > 0: Text {
+                    horizontal-stretch: 0;
+                    text: root.completed + " / " + root.total + " · " + floor(root.clamped-progress * 100) + "%";
+                    color: Theme.muted;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+            }
+
+            ProgressIndicator {
+                height: 6px;
+                progress: root.clamped-progress;
+                indeterminate: root.total <= 0 && root.clamped-progress <= 0;
+                accessible-label: "Scanning for exact duplicates";
+            }
+
+            HorizontalLayout {
+                Rectangle { horizontal-stretch: 1; }
+                ToolButton {
+                    text: "Cancel";
+                    label: "Cancel duplicate scan";
+                    chip: true;
+                    danger: true;
+                    clicked => { root.cancel(); }
+                }
+            }
+        }
+    }
+}

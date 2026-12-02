@@ -1,0 +1,145 @@
+import { Icons } from "../icons.slint";
+import { Theme } from "../theme.slint";
+import { ToolButton } from "tool-button.slint";
+
+export struct CalendarDate {
+    day: int,
+    month: int,
+    year: int,
+}
+
+export global CalendarLogic {
+    callback parse-date(string) -> CalendarDate;
+    callback format-date(int, int, int) -> string;
+    pure callback month-label(int, int) -> string;
+    pure callback day-at(int, int, int, int) -> int;
+}
+
+export component DateField inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder: "DD-MM-YYYY";
+    in property <bool> align-right: false;
+    callback edited(string);
+    property <CalendarDate> selected-date;
+    property <int> shown-month;
+    property <int> shown-year;
+    height: 28px;
+    min-width: 120px;
+
+    public function open-calendar() {
+        root.selected-date = CalendarLogic.parse-date(root.text);
+        root.shown-month = root.selected-date.month;
+        root.shown-year = root.selected-date.year;
+        picker.show();
+    }
+    function change-month(delta: int) {
+        if root.shown-month + delta < 1 {
+            root.shown-month = 12;
+            root.shown-year -= 1;
+        } else if root.shown-month + delta > 12 {
+            root.shown-month = 1;
+            root.shown-year += 1;
+        } else {
+            root.shown-month += delta;
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 4px;
+        ToolButton {
+            text: root.text == "" ? root.placeholder : root.text;
+            icon: Icons.calendar;
+            chip: true;
+            active: root.text != "";
+            align-left: true;
+            horizontal-stretch: 1;
+            clicked => { root.open-calendar(); }
+        }
+        ToolButton {
+            text: "×";
+            chip: true;
+            width: 26px;
+            content-inset: 0px;
+            enabled: root.text != "";
+            label: "Clear " + root.placeholder;
+            clicked => { root.text = ""; root.edited(""); }
+        }
+    }
+
+    picker := PopupWindow {
+        close-policy: close-on-click-outside;
+        x: root.align-right ? root.width - self.width : 0px;
+        y: root.height + 4px;
+        width: 280px;
+        height: 296px;
+        Rectangle {
+            background: Theme.raised;
+            border-color: Theme.control-border;
+            border-width: 1px;
+            border-radius: 8px;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 4px;
+                Text {
+                    text: root.placeholder;
+                    color: Theme.muted;
+                    font-size: 11px;
+                    height: 18px;
+                }
+                HorizontalLayout {
+                    height: 28px;
+                    spacing: 4px;
+                    ToolButton {
+                        icon: Icons.left;
+                        icon-only: true;
+                        label: "Previous month";
+                        clicked => { root.change-month(-1); }
+                    }
+                    Text {
+                        text: CalendarLogic.month-label(root.shown-month, root.shown-year);
+                        color: Theme.foreground;
+                        font-size: 12px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    ToolButton {
+                        icon: Icons.right;
+                        icon-only: true;
+                        label: "Next month";
+                        clicked => { root.change-month(1); }
+                    }
+                }
+                HorizontalLayout {
+                    height: 22px;
+                    for weekday in ["M", "T", "W", "T", "F", "S", "S"]: Text {
+                        text: weekday;
+                        color: Theme.muted;
+                        font-size: 11px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                for row in 6: HorizontalLayout {
+                    height: 28px;
+                    spacing: 4px;
+                    for column in 7: ToolButton {
+                        width: 32px;
+                        height: 28px;
+                        content-inset: 0px;
+                        private property <int> day: CalendarLogic.day-at(root.shown-month, root.shown-year, row, column);
+                        text: self.day > 0 ? "\{self.day}" : "";
+                        enabled: self.day > 0;
+                        primary: self.day > 0 && self.day == root.selected-date.day && root.shown-month == root.selected-date.month && root.shown-year == root.selected-date.year;
+                        clicked => {
+                            root.text = CalendarLogic.format-date(self.day, root.shown-month, root.shown-year);
+                            root.edited(root.text);
+                            picker.close();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,21 @@
+export struct ImageRow {
+    path: string, name: string, directory: string, format: string, date: string, source: string,
+    thumbnail: image, index: int, band: int, rating: int, rejected: bool, paired: bool, rotation: int, video: bool, raw: bool, duration: string, year: string,
+    checked: bool, subtitle: string, copy-badge: bool,
+}
+export struct LibraryBand { label: string, count: int, cells: [ImageRow], offset: float, size: float }
+
+export struct DetailRow { label: string, value: string }
+
+export struct DateMark { label:string, title:string, offset:float, index:int, major:bool }
+
+export struct FilterChip { key: string, label: string }
+export struct ContextItem {
+    path: string,
+    name: string,
+    rating: int,
+    rejected: bool,
+    dimensions-label: string,
+    camera-label: string,
+    format-label: string,
+}

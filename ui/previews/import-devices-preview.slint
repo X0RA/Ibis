@@ -1,0 +1,41 @@
+import "../assets/fonts/Inter.ttf";
+import { ImportDevicesPage } from "../pages/import/import-devices-page.slint";
+import { DeviceInfo } from "../pages/import/import-types.slint";
+
+export component ImportDevicesPreview inherits Window {
+    default-font-family: "Inter";
+    width: 1400px;
+    height: 760px;
+
+    in property <[DeviceInfo]> sample-devices: [
+        { locator: "sample-1", name: "Sample Phone", kind: "Apple iPhone", phone: true },
+        { locator: "sample-2", name: "Sample Mirrorless Camera", kind: "USB Camera (PTP/MTP)", phone: false },
+    ];
+
+    ImportDevicesPage {
+        x: 0px;
+        y: 0px;
+        width: 700px;
+        height: 760px;
+        import-supported: true;
+        devices: root.sample-devices;
+    }
+    ImportDevicesPage {
+        x: 704px;
+        y: 0px;
+        width: 696px;
+        height: 378px;
+        is-macos: true;
+        import-supported: true;
+        scanning: true;
+        devices: [];
+    }
+    ImportDevicesPage {
+        x: 704px;
+        y: 382px;
+        width: 696px;
+        height: 378px;
+        import-supported: false;
+        devices: [];
+    }
+}

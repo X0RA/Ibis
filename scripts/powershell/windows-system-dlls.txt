@@ -1,0 +1,39 @@
+# Standard Windows 10/11 system DLLs allowed to stay external during runtime staging.
+# Check any additions against a clean Windows install, not the build machine's System32.
+# Vulkan, OpenCL, and debug CRT DLLs are intentionally excluded so they must be bundled or rejected.
+advapi32.dll
+avicap32.dll
+avrt.dll
+bcrypt.dll
+bcryptprimitives.dll
+cfgmgr32.dll
+combase.dll
+comctl32.dll
+crypt32.dll
+d2d1.dll
+dwmapi.dll
+dwrite.dll
+gdi32.dll
+imm32.dll
+iphlpapi.dll
+kernel32.dll
+msimg32.dll
+msvcrt.dll
+ncrypt.dll
+normaliz.dll
+ntdll.dll
+ole32.dll
+oleaut32.dll
+opengl32.dll
+propsys.dll
+secur32.dll
+setupapi.dll
+shcore.dll
+shell32.dll
+shlwapi.dll
+user32.dll
+uxtheme.dll
+version.dll
+winmm.dll
+wldap32.dll
+ws2_32.dll

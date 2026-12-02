@@ -1,0 +1,277 @@
+import { AppUpdateSettings } from "app-update-settings.slint";
+import { ScrollView } from "std-widgets.slint";
+import { ToolButton, Separator } from "../../components/tool-button.slint";
+import { Icons } from "../../icons.slint";
+import { Theme } from "../../theme.slint";
+
+component SettingsNote inherits Rectangle {
+    in property <image> icon;
+    in property <string> text;
+    height:max(18px,note-text.preferred-height);
+    Image { x:0px;y:2px;width:14px;height:14px;source:root.icon;colorize:Theme.muted;image-fit:contain; }
+    note-text := Text { x:24px;y:0px;width:parent.width - 24px;height:self.preferred-height;text:root.text;wrap:word-wrap;color:#8e959f;font-size:12px; }
+}
+
+export component SettingsPage inherits Rectangle {
+    in property <bool> update-development:true;
+    in property <bool> update-supported:false;
+    in property <bool> update-busy:false;
+    in property <string> update-error;
+    in property <string> update-status;
+    in property <string> update-latest;
+    in property <bool> update-installable:false;
+    in property <bool> update-installed:false;
+    in property <string> update-url;
+    in property <bool> auto-update-check:true;
+    callback check-app-update();
+    callback install-app-update();
+    callback change-auto-update-check(bool);
+    callback open-update-release(string);
+
+    in property <bool> write-metadata;
+    in property <bool> use-exiv2-default:false;
+    in property <string> exif-decoder-cli-override;
+    in property <string> metadata-status;
+    in property <bool> scan-by-extension:false;
+    in property <string> scan-filter-cli-override;
+    in property <string> scan-filter-status;
+    in property <bool> enabled:true;
+    in property <bool> return-to-viewer;
+    in property <string> return-label: root.return-to-viewer ? "Viewer" : "Library";
+    in property <bool> import-supported:false;
+    in property <bool> show-hidden-iphone-gallery:true;
+    in property <string> status;
+    in property <string> app-version;
+    callback change-mode(bool);
+    callback change-exiv2-default(bool);
+    callback change-scan-filter(bool);
+    callback change-show-hidden-gallery(bool);
+    callback close();
+    background:Theme.background;
+    forward-focus:app-records;
+    init=>{if root.write-metadata {file-metadata.focus();}else{app-records.focus();}}
+
+    Rectangle { x:0px;y:0px;width:parent.width;height:34px;background:Theme.toolbar;
+        HorizontalLayout { y:5px;height:24px;padding-left:12px;padding-right:12px;spacing:6px;alignment:start;
+            ToolButton { text:root.return-label;icon:Icons.back;height:24px;clicked=>{root.close();} }
+            Separator { }
+            Text { text:"Settings";color:Theme.foreground;font-size:12px;font-weight:500;vertical-alignment:center; }
+        }
+        Rectangle { y:parent.height - 1px;width:parent.width;height:1px;background:Theme.border; }
+    }
+    settings-scroll := ScrollView {
+        x:0px;y:34px;width:parent.width;height:parent.height - 34px;
+        horizontal-scrollbar-policy:always-off;
+        content-width:self.visible-width;content-height:body.height + 96px;
+        body := VerticalLayout {
+            x:(settings-scroll.visible-width - self.width)/2;y:48px;
+            width:min(680px,settings-scroll.visible-width - 40px);
+            height:self.preferred-height;spacing:32px;alignment:start;
+            Text { text:"Settings";color:Theme.foreground;font-size:20px;font-weight:600; }
+            VerticalLayout { spacing:10px;
+                Text { text:"RATINGS";color:Theme.muted;font-size:11px;font-weight:600;letter-spacing:0.66px; }
+                ratings-card := Rectangle {
+                    background:Theme.surface;border-radius:8px;border-width:1px;border-color:Theme.border;
+                    height:card-header.height + notes.height + 27px;
+                    card-header := Rectangle {
+                        x:0px;y:0px;width:parent.width;
+                        private property <bool> stacked:root.width < 700px;
+                        height:self.stacked ? heading.height + storage-mode.height + 44px : max(heading.height,storage-mode.height) + 32px;
+                        heading := VerticalLayout {
+                            x:18px;y:16px;width:min(380px,card-header.stacked ? parent.width - 36px : storage-mode.x - 42px);
+                            height:self.preferred-height;spacing:4px;
+                            Text { text:"Save ratings and rejections to";color:Theme.foreground;font-size:13px;font-weight:500;wrap:word-wrap; }
+                            Text { text:"App records leave your files untouched. File metadata writes the XMP rating so other apps can read it.";color:Theme.secondary;font-size:12px;wrap:word-wrap; }
+                        }
+                        storage-mode := Rectangle {
+                            x:card-header.stacked ? 18px : parent.width - self.width - 18px;
+                            y:card-header.stacked ? heading.y + heading.height + 12px : (parent.height - self.height)/2;
+                            width:app-records.min-width + file-metadata.min-width + 3px;height:30px;
+                            background:Theme.raised;border-width:1px;border-color:Theme.control-border;border-radius:6px;clip:true;
+                            app-records := ToolButton {
+                                x:1px;y:1px;width:self.min-width;height:28px;text:"App records";content-inset:12px;border-radius:0px;
+                                enabled:root.enabled;active:!root.write-metadata;
+                                accessible-checkable:true;accessible-checked:!root.write-metadata;
+                                clicked=>{if root.write-metadata {root.change-mode(false);}}
+                            }
+                            Rectangle { x:app-records.x + app-records.width;y:1px;width:1px;height:28px;background:Theme.control-border; }
+                            file-metadata := ToolButton {
+                                x:app-records.x + app-records.width + 1px;y:1px;width:self.min-width;height:28px;text:"File metadata";content-inset:12px;border-radius:0px;
+                                enabled:root.enabled;active:root.write-metadata;
+                                accessible-checkable:true;accessible-checked:root.write-metadata;
+                                clicked=>{if !root.write-metadata {root.change-mode(true);}}
+                            }
+                        }
+                    }
+                    Rectangle { y:card-header.height;width:parent.width;height:1px;background:Theme.border; }
+                    notes := VerticalLayout {
+                        x:18px;y:card-header.height + 13px;width:parent.width - 36px;height:self.preferred-height;spacing:8px;
+                        SettingsNote { icon:Icons.storage-switch;text:"Switching changes where ratings are read and saved. Existing ratings are not copied across."; }
+                        SettingsNote { icon:Icons.reject;text:"In file metadata, a rejection is stored as rating −1 and replaces the stars. Setting stars clears it."; }
+                        SettingsNote { icon:Icons.warning;text:"Writes run in the background with ExifTool. Read-only or unsupported files show an error."; }
+                        SettingsNote { icon:Icons.rotate;text:"Rotation is always kept in app records and never changes the file."; }
+                        if root.status!="": Text { text:root.status;wrap:word-wrap;color:Theme.secondary;font-size:12px; }
+                    }
+                }
+            }
+            VerticalLayout { spacing:10px;
+                Text { text:"SCANNING";color:Theme.muted;font-size:11px;font-weight:600;letter-spacing:0.66px; }
+                scan-filter-card := Rectangle {
+                    background:Theme.surface;border-radius:8px;border-width:1px;border-color:Theme.border;
+                    height:scan-filter-header.height + scan-filter-notes.height + 27px;
+                    scan-filter-header := Rectangle {
+                        x:0px;y:0px;width:parent.width;
+                        private property <bool> stacked:root.width < 700px;
+                        height:self.stacked ? scan-filter-heading.height + scan-filter-mode.height + 44px : max(scan-filter-heading.height,scan-filter-mode.height) + 32px;
+                        scan-filter-heading := VerticalLayout {
+                            x:18px;y:16px;width:min(380px,scan-filter-header.stacked ? parent.width - 36px : scan-filter-mode.x - 42px);
+                            height:self.preferred-height;spacing:4px;
+                            Text { text:"Discover media files by";color:Theme.foreground;font-size:13px;font-weight:500;wrap:word-wrap; }
+                            Text { text:"Magic bytes inspect file headers to find photos and videos regardless of extension. Extension matches filenames without opening non-media files.";color:Theme.secondary;font-size:12px;wrap:word-wrap; }
+                        }
+                        scan-filter-mode := Rectangle {
+                            x:scan-filter-header.stacked ? 18px : parent.width - self.width - 18px;
+                            y:scan-filter-header.stacked ? scan-filter-heading.y + scan-filter-heading.height + 12px : (parent.height - self.height)/2;
+                            width:scan-magic.min-width + scan-ext.min-width + 3px;height:30px;
+                            background:Theme.raised;border-width:1px;border-color:Theme.control-border;border-radius:6px;clip:true;
+                            scan-magic := ToolButton {
+                                x:1px;y:1px;width:self.min-width;height:28px;text:"Magic bytes";content-inset:12px;border-radius:0px;
+                                enabled:root.enabled;active:!root.scan-by-extension;
+                                accessible-checkable:true;accessible-checked:!root.scan-by-extension;
+                                clicked=>{if root.scan-by-extension {root.change-scan-filter(false);}}
+                            }
+                            Rectangle { x:scan-magic.x + scan-magic.width;y:1px;width:1px;height:28px;background:Theme.control-border; }
+                            scan-ext := ToolButton {
+                                x:scan-magic.x + scan-magic.width + 1px;y:1px;width:self.min-width;height:28px;text:"Extension";content-inset:12px;border-radius:0px;
+                                enabled:root.enabled;active:root.scan-by-extension;
+                                accessible-checkable:true;accessible-checked:root.scan-by-extension;
+                                clicked=>{if !root.scan-by-extension {root.change-scan-filter(true);}}
+                            }
+                        }
+                    }
+                    Rectangle { y:scan-filter-header.height;width:parent.width;height:1px;background:Theme.border; }
+                    scan-filter-notes := VerticalLayout {
+                        x:18px;y:scan-filter-header.height + 13px;width:parent.width - 36px;height:self.preferred-height;spacing:8px;
+                        SettingsNote { icon:Icons.storage-switch;text:"Magic bytes (default) finds renamed or extensionless media while skipping code, text, and other non-media files."; }
+                        SettingsNote { icon:Icons.warning;text:"Extension mode avoids opening non-media files on large mixed folders or network drives, but skips media with missing or non-standard extensions."; }
+                        if root.scan-filter-cli-override!="": SettingsNote { icon:Icons.storage-switch;text:"Overridden for this session by --scan-filter " + root.scan-filter-cli-override + ". Changes apply on the next launch without that flag."; }
+                        if root.scan-filter-status!="": Text { text:root.scan-filter-status;wrap:word-wrap;color:Theme.secondary;font-size:12px; }
+                    }
+                }
+            }
+            VerticalLayout { spacing:10px;
+                Text { text:"METADATA";color:Theme.muted;font-size:11px;font-weight:600;letter-spacing:0.66px; }
+                metadata-card := Rectangle {
+                    background:Theme.surface;border-radius:8px;border-width:1px;border-color:Theme.border;
+                    height:metadata-header.height + metadata-notes.height + 27px;
+                    metadata-header := Rectangle {
+                        x:0px;y:0px;width:parent.width;
+                        private property <bool> stacked:root.width < 700px;
+                        height:self.stacked ? metadata-heading.height + exif-reader-mode.height + 44px : max(metadata-heading.height,exif-reader-mode.height) + 32px;
+                        metadata-heading := VerticalLayout {
+                            x:18px;y:16px;width:min(380px,metadata-header.stacked ? parent.width - 36px : exif-reader-mode.x - 42px);
+                            height:self.preferred-height;spacing:4px;
+                            Text { text:"Default metadata reader";color:Theme.foreground;font-size:13px;font-weight:500;wrap:word-wrap; }
+                            Text { text:"Default uses in-process exiftool-rs with ExifTool fallback. Exiv2 reads EXIF and XMP using exiv2 from PATH.";color:Theme.secondary;font-size:12px;wrap:word-wrap; }
+                        }
+                        exif-reader-mode := Rectangle {
+                            x:metadata-header.stacked ? 18px : parent.width - self.width - 18px;
+                            y:metadata-header.stacked ? metadata-heading.y + metadata-heading.height + 12px : (parent.height - self.height)/2;
+                            width:exif-default.min-width + exif-exiv2.min-width + 3px;height:30px;
+                            background:Theme.raised;border-width:1px;border-color:Theme.control-border;border-radius:6px;clip:true;
+                            exif-default := ToolButton {
+                                x:1px;y:1px;width:self.min-width;height:28px;text:"Default (Auto)";content-inset:12px;border-radius:0px;
+                                enabled:root.enabled;active:!root.use-exiv2-default;
+                                accessible-checkable:true;accessible-checked:!root.use-exiv2-default;
+                                clicked=>{if root.use-exiv2-default {root.change-exiv2-default(false);}}
+                            }
+                            Rectangle { x:exif-default.x + exif-default.width;y:1px;width:1px;height:28px;background:Theme.control-border; }
+                            exif-exiv2 := ToolButton {
+                                x:exif-default.x + exif-default.width + 1px;y:1px;width:self.min-width;height:28px;text:"Exiv2";content-inset:12px;border-radius:0px;
+                                enabled:root.enabled;active:root.use-exiv2-default;
+                                accessible-checkable:true;accessible-checked:root.use-exiv2-default;
+                                clicked=>{if !root.use-exiv2-default {root.change-exiv2-default(true);}}
+                            }
+                        }
+                    }
+                    Rectangle { y:metadata-header.height;width:parent.width;height:1px;background:Theme.border; }
+                    metadata-notes := VerticalLayout {
+                        x:18px;y:metadata-header.height + 13px;width:parent.width - 36px;height:self.preferred-height;spacing:8px;
+                        SettingsNote { icon:Icons.warning;text:"Exiv2 requires exiv2 on PATH, has no fallback, and covers fewer formats and RAW tags. XMP rating writes still use ExifTool."; }
+                        if root.exif-decoder-cli-override!="": SettingsNote { icon:Icons.storage-switch;text:"Overridden for this session by --exif-decoder " + root.exif-decoder-cli-override + ". Changes apply on the next launch without that flag."; }
+                        if root.metadata-status!="": Text { text:root.metadata-status;wrap:word-wrap;color:Theme.secondary;font-size:12px; }
+                    }
+                }
+            }
+            if root.import-supported: VerticalLayout { spacing:10px;
+                Text { text:"DEVICE IMPORT";color:Theme.muted;font-size:11px;font-weight:600;letter-spacing:0.66px; }
+                Rectangle {
+                    background:Theme.surface;border-radius:8px;border-width:1px;border-color:Theme.border;
+                    height:import-card-header.height;
+                    import-card-header := Rectangle {
+                        x:0px;y:0px;width:parent.width;
+                        private property <bool> stacked:root.width < 700px;
+                        height:self.stacked ? import-heading.height + hidden-toggle.height + 44px : max(import-heading.height,hidden-toggle.height) + 32px;
+                        import-heading := VerticalLayout {
+                            x:18px;y:16px;width:min(380px,import-card-header.stacked ? parent.width - 36px : hidden-toggle.x - 42px);
+                            height:self.preferred-height;spacing:4px;
+                            Text { text:"iPhone Hidden gallery selector";color:Theme.foreground;font-size:13px;font-weight:500;wrap:word-wrap; }
+                            Text {
+                                text: root.show-hidden-iphone-gallery
+                                    ? "iPhone browsing can switch between Library and Hidden."
+                                    : "iPhone browsing only shows the Library gallery.";
+                                color:Theme.secondary;font-size:12px;wrap:word-wrap;
+                            }
+                        }
+                        hidden-toggle := Rectangle {
+                            x:import-card-header.stacked ? 18px : parent.width - self.width - 18px;
+                            y:import-card-header.stacked ? import-heading.y + import-heading.height + 12px : (parent.height - self.height)/2;
+                            width:hidden-show.min-width + hidden-hide.min-width + 3px;height:30px;
+                            background:Theme.raised;border-width:1px;border-color:Theme.control-border;border-radius:6px;clip:true;
+                            hidden-show := ToolButton {
+                                x:1px;y:1px;width:self.min-width;height:28px;text:"Show";content-inset:12px;border-radius:0px;
+                                active:root.show-hidden-iphone-gallery;
+                                accessible-checkable:true;accessible-checked:root.show-hidden-iphone-gallery;
+                                clicked=>{if !root.show-hidden-iphone-gallery {root.change-show-hidden-gallery(true);}}
+                            }
+                            Rectangle { x:hidden-show.x + hidden-show.width;y:1px;width:1px;height:28px;background:Theme.control-border; }
+                            hidden-hide := ToolButton {
+                                x:hidden-show.x + hidden-show.width + 1px;y:1px;width:self.min-width;height:28px;text:"Hide";content-inset:12px;border-radius:0px;
+                                active:!root.show-hidden-iphone-gallery;
+                                accessible-checkable:true;accessible-checked:!root.show-hidden-iphone-gallery;
+                                clicked=>{if root.show-hidden-iphone-gallery {root.change-show-hidden-gallery(false);}}
+                            }
+                        }
+                    }
+                }
+            }
+            VerticalLayout { spacing:10px;
+                Text { text:"UPDATES";color:Theme.muted;font-size:11px;font-weight:600;letter-spacing:0.66px; }
+                AppUpdateSettings {
+                    update-development:root.update-development;
+                    update-supported:root.update-supported;
+                    update-busy:root.update-busy;
+                    update-error:root.update-error;
+                    update-status:root.update-status;
+                    update-latest:root.update-latest;
+                    update-installable:root.update-installable;
+                    update-installed:root.update-installed;
+                    update-url:root.update-url;
+                    auto-update-check:root.auto-update-check;
+                    check-app-update=>{root.check-app-update();}
+                    install-app-update=>{root.install-app-update();}
+                    change-auto-update-check(value)=>{root.change-auto-update-check(value);}
+                    open-update-release(url)=>{root.open-update-release(url);}
+                }
+            }
+            VerticalLayout { spacing:16px;
+                Rectangle { height:1px;background:Theme.border; }
+                HorizontalLayout { spacing:16px;
+                    Text { text:"ibis";color:Theme.muted;font-size:12px; }
+                    Rectangle { horizontal-stretch:1; }
+                    version-label := Text { text:"Version " + root.app-version;color:Theme.muted;font-size:12px; }
+                }
+            }
+        }
+    }
+}

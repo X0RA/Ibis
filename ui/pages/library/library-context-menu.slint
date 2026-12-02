@@ -1,0 +1,296 @@
+import { Icons } from "../../icons.slint";
+import { Theme } from "../../theme.slint";
+import { ContextItem } from "../../media-types.slint";
+
+component ContextMenuRow inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <string> shortcut;
+    in property <bool> danger: false;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    in property <bool> focused: false;
+    callback clicked();
+    callback hovered();
+    height: 28px;
+    border-radius: 5px;
+    private property <bool> highlighted: (touch.has-hover || root.focused) && root.enabled;
+    background: root.highlighted ? (root.danger ? #3a1f24 : Theme.hover) : transparent;
+    private property <color> ink: !root.enabled ? Theme.disabled : root.danger ? Theme.danger : root.active ? #8cc2ff : root.highlighted ? Theme.foreground : Theme.secondary;
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 8px;
+        Rectangle {
+            width: 14px;
+            Image {
+                y: (parent.height - 14px) / 2;
+                width: 14px;
+                height: 14px;
+                source: root.icon;
+                colorize: root.ink;
+                image-fit: contain;
+            }
+        }
+        Text {
+            min-width: 0px;
+            horizontal-stretch: 1;
+            text: root.text;
+            color: root.ink;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.shortcut != "": Text {
+            text: root.shortcut;
+            color: root.enabled ? Theme.muted : Theme.disabled;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        changed has-hover => { if self.has-hover { root.hovered(); } }
+        clicked => { root.clicked(); }
+    }
+}
+
+component ContextMenuDivider inherits Rectangle {
+    height: 9px;
+    Rectangle {
+        x: 6px;
+        y: 4px;
+        width: parent.width - 12px;
+        height: 1px;
+        background: Theme.border;
+    }
+}
+
+export component LibraryContextMenu inherits PopupWindow {
+    in property <ContextItem> item;
+    in property <bool> is-macos: false;
+    in property <bool> edit-busy: false;
+    in-out property <int> cursor: 0;
+
+    callback dismissed();
+    callback context-open(string);
+    callback context-rate(string, int);
+    callback context-toggle-reject(string);
+    callback context-rotate(string);
+    callback context-action(string, string);
+    callback filter-by-dimensions(string);
+    callback filter-by-camera(string);
+    callback filter-by-format(string);
+
+    close-policy: close-on-click-outside;
+    width: 276px;
+    forward-focus: ctx-focus;
+
+    function slot-enabled(slot: int) -> bool {
+        if slot == 0 || slot == 6 || slot == 7 || slot == 8 { return true; }
+        if slot == 1 || slot == 2 { return !root.edit-busy; }
+        if slot == 3 { return root.item.dimensions-label != ""; }
+        if slot == 4 { return root.item.camera-label != ""; }
+        if slot == 5 { return root.item.format-label != ""; }
+        return false;
+    }
+
+    function step-cursor(delta: int) {
+        let s1 = mod(root.cursor + delta + 9, 9);
+        let s2 = root.slot-enabled(s1) ? s1 : mod(s1 + delta + 9, 9);
+        let s3 = root.slot-enabled(s2) ? s2 : mod(s2 + delta + 9, 9);
+        let s4 = root.slot-enabled(s3) ? s3 : mod(s3 + delta + 9, 9);
+        let s5 = root.slot-enabled(s4) ? s4 : mod(s4 + delta + 9, 9);
+        let s6 = root.slot-enabled(s5) ? s5 : mod(s5 + delta + 9, 9);
+        root.cursor = root.slot-enabled(s6) ? s6 : 0;
+    }
+
+    function activate-slot(slot: int) {
+        if !root.slot-enabled(slot) { return; }
+        let p = root.item.path;
+        root.close();
+        if p == "" { root.dismissed(); return; }
+        if slot == 0 { root.context-open(p); return; }
+        if slot == 1 { root.context-toggle-reject(p); root.dismissed(); return; }
+        if slot == 2 { root.context-rotate(p); root.dismissed(); return; }
+        if slot == 3 { root.filter-by-dimensions(p); return; }
+        if slot == 4 { root.filter-by-camera(p); return; }
+        if slot == 5 { root.filter-by-format(p); return; }
+        if slot == 6 { root.context-action("reveal", p); root.dismissed(); return; }
+        if slot == 7 { root.context-action("copy-path", p); root.dismissed(); return; }
+        if slot == 8 { root.context-action("trash", p); root.dismissed(); return; }
+    }
+
+    Rectangle {
+        background: Theme.raised;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Theme.control-border;
+        drop-shadow-blur: 16px;
+        drop-shadow-color: #00000080;
+        drop-shadow-offset-y: 4px;
+    }
+
+    ctx-focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape { root.close(); root.dismissed(); return accept; }
+            if event.text == Key.DownArrow { root.step-cursor(1); return accept; }
+            if event.text == Key.UpArrow { root.step-cursor(-1); return accept; }
+            if event.text == Key.Return || event.text == " " { root.activate-slot(root.cursor); return accept; }
+            if !root.edit-busy && root.item.path != "" {
+                if event.text == "0" { root.close(); root.context-rate(root.item.path, 0); root.dismissed(); return accept; }
+                if event.text == "1" { root.close(); root.context-rate(root.item.path, 1); root.dismissed(); return accept; }
+                if event.text == "2" { root.close(); root.context-rate(root.item.path, 2); root.dismissed(); return accept; }
+                if event.text == "3" { root.close(); root.context-rate(root.item.path, 3); root.dismissed(); return accept; }
+                if event.text == "4" { root.close(); root.context-rate(root.item.path, 4); root.dismissed(); return accept; }
+                if event.text == "5" { root.close(); root.context-rate(root.item.path, 5); root.dismissed(); return accept; }
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            padding: 5px;
+            spacing: 0px;
+
+            ContextMenuRow {
+                text: "Open";
+                icon: Icons.fullscreen;
+                shortcut: "↵";
+                focused: root.cursor == 0;
+                hovered => { root.cursor = 0; }
+                clicked => { root.activate-slot(0); }
+            }
+            ContextMenuDivider { }
+
+            // Inline star rating row
+            Rectangle {
+                height: 30px;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 6px;
+                    spacing: 4px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "Rate";
+                        color: root.edit-busy ? Theme.disabled : Theme.muted;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                    Rectangle {
+                        width: 22px;
+                        height: 24px;
+                        y: 3px;
+                        border-radius: 4px;
+                        background: clear-rate-touch.has-hover && !root.edit-busy ? Theme.hover : transparent;
+                        Text {
+                            text: "×";
+                            font-size: 13px;
+                            color: root.edit-busy ? Theme.disabled : clear-rate-touch.has-hover ? Theme.foreground : Theme.muted;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        clear-rate-touch := TouchArea {
+                            enabled: !root.edit-busy;
+                            mouse-cursor: !root.edit-busy ? pointer : default;
+                            clicked => { root.close(); root.context-rate(root.item.path, 0); root.dismissed(); }
+                        }
+                    }
+                    for star in [1, 2, 3, 4, 5]: Rectangle {
+                        width: 22px;
+                        height: 24px;
+                        y: 3px;
+                        border-radius: 4px;
+                        background: ctx-star-touch.has-hover && !root.edit-busy ? Theme.hover : transparent;
+                        Text {
+                            text: "★";
+                            font-size: 14px;
+                            color: root.edit-busy ? Theme.disabled
+                                : star <= root.item.rating ? #f2b84b
+                                : ctx-star-touch.has-hover ? Theme.foreground : Theme.muted;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        ctx-star-touch := TouchArea {
+                            enabled: !root.edit-busy;
+                            mouse-cursor: !root.edit-busy ? pointer : default;
+                            clicked => {
+                                root.close();
+                                root.context-rate(root.item.path, root.item.rating == star ? 0 : star);
+                                root.dismissed();
+                            }
+                        }
+                    }
+                }
+            }
+
+            ContextMenuRow {
+                text: root.item.rejected ? "Clear Rejected" : "Mark as Rejected";
+                icon: Icons.reject;
+                active: root.item.rejected;
+                enabled: !root.edit-busy;
+                focused: root.cursor == 1;
+                hovered => { root.cursor = 1; }
+                clicked => { root.activate-slot(1); }
+            }
+            ContextMenuRow {
+                text: "Rotate 90°";
+                icon: Icons.rotate;
+                enabled: !root.edit-busy;
+                focused: root.cursor == 2;
+                hovered => { root.cursor = 2; }
+                clicked => { root.activate-slot(2); }
+            }
+
+            if root.item.dimensions-label != "" || root.item.camera-label != "" || root.item.format-label != "": ContextMenuDivider { }
+            if root.item.dimensions-label != "": ContextMenuRow {
+                text: "Filter by Same Dimensions (" + root.item.dimensions-label + ")";
+                icon: Icons.filter;
+                focused: root.cursor == 3;
+                hovered => { root.cursor = 3; }
+                clicked => { root.activate-slot(3); }
+            }
+            if root.item.camera-label != "": ContextMenuRow {
+                text: "Filter by Same Camera (" + root.item.camera-label + ")";
+                icon: Icons.camera;
+                focused: root.cursor == 4;
+                hovered => { root.cursor = 4; }
+                clicked => { root.activate-slot(4); }
+            }
+            if root.item.format-label != "": ContextMenuRow {
+                text: "Filter by Same Format (" + root.item.format-label + ")";
+                icon: Icons.layers;
+                focused: root.cursor == 5;
+                hovered => { root.cursor = 5; }
+                clicked => { root.activate-slot(5); }
+            }
+
+            ContextMenuDivider { }
+            ContextMenuRow {
+                text: root.is-macos ? "Reveal in Finder" : "Show in Folder";
+                icon: Icons.reveal;
+                focused: root.cursor == 6;
+                hovered => { root.cursor = 6; }
+                clicked => { root.activate-slot(6); }
+            }
+            ContextMenuRow {
+                text: "Copy File Path";
+                icon: Icons.copy;
+                focused: root.cursor == 7;
+                hovered => { root.cursor = 7; }
+                clicked => { root.activate-slot(7); }
+            }
+
+            ContextMenuDivider { }
+            ContextMenuRow {
+                text: "Move to Trash";
+                icon: Icons.trash;
+                shortcut: "⌫";
+                danger: true;
+                focused: root.cursor == 8;
+                hovered => { root.cursor = 8; }
+                clicked => { root.activate-slot(8); }
+            }
+        }
+    }
+}

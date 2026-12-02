@@ -1,0 +1,351 @@
+use super::{catalog, duplicates, organize, selection, settings, sorting};
+use crate::media::{self, ImageEntry};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    path::PathBuf,
+    sync::{Arc, atomic::AtomicBool, mpsc::Sender},
+};
+
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) settings: settings::Settings,
+    pub(super) settings_load_error: bool,
+    pub(super) metadata_busy: bool,
+    pub(super) metadata_epoch: u64,
+    pub(super) metadata_writes: HashMap<PathBuf, (u64, i32)>,
+    pub(super) entries: Vec<ImageEntry>,
+    pub(super) all: Vec<ImageEntry>,
+    pub(super) edits: HashMap<PathBuf, catalog::Edit>,
+    pub(super) pairs: HashMap<PathBuf, PathBuf>,
+    pub(super) positions: HashMap<PathBuf, usize>,
+    pub(super) thumbs: HashMap<PathBuf, PathBuf>,
+    pub(super) wanted: HashSet<PathBuf>,
+    pub(super) failed_thumbs: HashSet<PathBuf>,
+    pub(super) thumb_requests: Option<Sender<(u64, Vec<ImageEntry>)>>,
+    pub(super) bands: Vec<(usize, usize, f32, f32)>,
+    pub(super) date_offsets: Vec<f32>,
+    pub(super) visible_bands: Option<Range<usize>>,
+    pub(super) viewport_top: f32,
+    pub(super) viewport_height: f32,
+    pub(super) columns: usize,
+    pub(super) row_height: f32,
+    pub(super) strip_count: usize,
+    pub(super) filter: catalog::Filter,
+    pub(super) active: Option<PathBuf>,
+    pub(super) preview_entry: Option<ImageEntry>,
+    pub(super) preview_generation: u64,
+    pub(super) pending_open: Option<PathBuf>,
+    pub(super) recursive: bool,
+    pub(super) cli_exif_decoder: Option<media::ExifDecoder>,
+    pub(super) exif_decoder: media::ExifDecoder,
+    pub(super) cli_scan_filter: Option<media::ScanFilter>,
+    pub(super) scan_filter: media::ScanFilter,
+    pub(super) scan_id: u64,
+    pub(super) scanning: bool,
+
+    pub(super) selected: Option<usize>,
+    pub(super) sort_column: sorting::Column,
+    pub(super) descending: bool,
+
+    pub(super) selection: selection::SelectionState,
+    pub(super) duplicate_mode: bool,
+    pub(super) duplicate_report: Option<duplicates::DuplicateReport>,
+    pub(super) duplicate_scanning: bool,
+    pub(super) duplicate_scan_id: u64,
+    pub(super) pre_dup_group_mode: i32,
+    pub(super) pre_dup_pair_files: bool,
+
+    pub(super) organize_run_id: u64,
+    pub(super) organize_cancel: Option<Arc<AtomicBool>>,
+    pub(super) organize_conflict_gate: Option<Arc<organize::OrganizeConflictGate>>,
+}
+
+pub fn sort_entries(s: &mut State, column: sorting::Column, descending: bool) {
+    match column {
+        sorting::Column::Rating => sorting::sort_by_optional(&mut s.entries, descending, |e| {
+            Some(s.edits.get(&e.path).map_or(0, |edit| edit.rating))
+        }),
+        sorting::Column::Added => sorting::sort_by_optional(&mut s.entries, descending, |e| {
+            s.edits.get(&e.path).and_then(|edit| edit.added_at)
+        }),
+        _ => sorting::sort(&mut s.entries, column, descending),
+    }
+}
+
+pub(crate) fn resolve_entry_by_path<'a>(s: &'a State, raw_path: &str) -> Option<&'a ImageEntry> {
+    if raw_path.is_empty() {
+        return None;
+    }
+    let path = std::path::Path::new(raw_path);
+    if let Some(&idx) = s.positions.get(path)
+        && let Some(entry) = s.entries.get(idx)
+        && entry.path == path
+    {
+        return Some(entry);
+    }
+    s.all.iter().find(|entry| entry.path == path)
+}
+
+pub(crate) fn remove_paths_from_state(s: &mut State, paths: &[PathBuf]) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    let set: std::collections::HashSet<&std::path::Path> =
+        paths.iter().map(PathBuf::as_path).collect();
+    let owned_set: std::collections::HashSet<PathBuf> = paths.iter().cloned().collect();
+    let before = s.all.len();
+    s.all.retain(|e| !set.contains(e.path.as_path()));
+    let changed = s.all.len() != before;
+    for path in paths {
+        s.edits.remove(path);
+        s.thumbs.remove(path);
+        s.failed_thumbs.remove(path);
+        s.wanted.remove(path);
+        s.metadata_writes.remove(path);
+        s.selection.selected.remove(path);
+        if s.selection.anchor.as_ref() == Some(path) {
+            s.selection.anchor = None;
+        }
+        if s.active.as_ref() == Some(path) {
+            s.active = None;
+        }
+    }
+    if let Some(ref mut report) = s.duplicate_report {
+        report.prune_removed(&owned_set);
+    }
+    if changed {
+        s.pairs = catalog::pairs(&s.all);
+    }
+    changed
+}
+
+#[cfg(test)]
+fn restore_entry_in_state(s: &mut State, entry: ImageEntry, edit: Option<catalog::Edit>) {
+    restore_entries_in_state(s, vec![(entry, edit)]);
+}
+
+pub(crate) fn restore_entries_in_state(
+    s: &mut State,
+    items: Vec<(ImageEntry, Option<catalog::Edit>)>,
+) {
+    if items.is_empty() {
+        return;
+    }
+    let mut existing: std::collections::HashSet<PathBuf> =
+        s.all.iter().map(|e| e.path.clone()).collect();
+    for (entry, edit) in items {
+        let path = entry.path.clone();
+        if existing.insert(path.clone()) {
+            s.all.push(entry);
+        }
+        if let Some(edit) = edit {
+            s.edits.insert(path.clone(), edit);
+        }
+        s.failed_thumbs.remove(&path);
+    }
+    s.pairs = catalog::pairs(&s.all);
+}
+
+pub(crate) fn apply_moved_paths_in_state(
+    s: &mut State,
+    current_folder: &std::path::Path,
+    moved: &[(PathBuf, PathBuf)],
+) -> bool {
+    let mut removed = Vec::new();
+    let mut changed = false;
+    for (source, target) in moved {
+        let keep = !current_folder.as_os_str().is_empty()
+            && if s.recursive {
+                target.starts_with(current_folder)
+            } else {
+                target.parent() == Some(current_folder)
+            };
+        if keep {
+            if let Some(entry) = s.all.iter_mut().find(|e| e.path == *source) {
+                entry.path = target.clone();
+                if let Some(edit) = s.edits.remove(source) {
+                    s.edits.insert(target.clone(), edit);
+                }
+                if let Some(thumb) = s.thumbs.remove(source) {
+                    s.thumbs.insert(target.clone(), thumb);
+                }
+                if s.failed_thumbs.remove(source) {
+                    s.failed_thumbs.insert(target.clone());
+                }
+                if s.wanted.remove(source) {
+                    s.wanted.insert(target.clone());
+                }
+                if let Some(write) = s.metadata_writes.remove(source) {
+                    s.metadata_writes.insert(target.clone(), write);
+                }
+                if s.active.as_ref() == Some(source) {
+                    s.active = Some(target.clone());
+                }
+                if s.selection.selected.remove(source) {
+                    s.selection.selected.insert(target.clone());
+                }
+                if s.selection.anchor.as_ref() == Some(source) {
+                    s.selection.anchor = Some(target.clone());
+                }
+                if let Some(ref mut report) = s.duplicate_report {
+                    for g in &mut report.groups {
+                        for p in &mut g.paths {
+                            if p == source {
+                                *p = target.clone();
+                            }
+                        }
+                    }
+                }
+                changed = true;
+            }
+        } else {
+            removed.push(source.clone());
+        }
+    }
+    if remove_paths_from_state(s, &removed) {
+        changed = true;
+    } else if changed {
+        s.pairs = catalog::pairs(&s.all);
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(date: Option<chrono::DateTime<chrono::Utc>>) -> ImageEntry {
+        ImageEntry {
+            path: PathBuf::from("a.jpg"),
+            format: "JPEG".into(),
+            orientation: 1,
+            video: false,
+            date,
+            metadata: serde_json::json!({}),
+            source: "EXIF",
+        }
+    }
+
+    #[test]
+    fn in_place_remove_restore_and_move_preserve_state_and_pairs() {
+        let dir = PathBuf::from("/shoot");
+        let mut jpg = entry(None);
+        jpg.path = dir.join("IMG_001.JPG");
+        jpg.format = "JPEG".into();
+        let mut raw = entry(None);
+        raw.path = dir.join("IMG_001.RAF");
+        raw.format = "RAF".into();
+        let mut other = entry(None);
+        other.path = dir.join("IMG_002.JPG");
+        other.format = "JPEG".into();
+
+        let mut state = State {
+            all: vec![jpg.clone(), raw.clone(), other.clone()],
+            recursive: true,
+            ..Default::default()
+        };
+        state.edits.insert(
+            jpg.path.clone(),
+            catalog::Edit {
+                rating: 4,
+                ..Default::default()
+            },
+        );
+        state
+            .thumbs
+            .insert(jpg.path.clone(), PathBuf::from("/cache/1.jpg"));
+        state
+            .thumbs
+            .insert(other.path.clone(), PathBuf::from("/cache/2.jpg"));
+        state.pairs = catalog::pairs(&state.all);
+        assert_eq!(state.pairs.len(), 2);
+
+        // Remove paired JPEG -> RAW remains, pair clears, unrelated thumb stays cached
+        let saved_edit = state.edits.get(&jpg.path).cloned();
+        assert!(remove_paths_from_state(&mut state, &[jpg.path.clone()]));
+        assert_eq!(state.all.len(), 2);
+        assert!(state.pairs.is_empty());
+        assert!(!state.thumbs.contains_key(&jpg.path));
+        assert!(state.thumbs.contains_key(&other.path));
+
+        // Restore JPEG -> pair and edit return without duplicates
+        restore_entry_in_state(&mut state, jpg.clone(), saved_edit);
+        assert_eq!(state.all.len(), 3);
+        assert_eq!(state.pairs.len(), 2);
+        assert_eq!(state.edits[&jpg.path].rating, 4);
+
+        // Move into a subfolder while recursive -> updated in-place
+        let sub_target = dir.join("Rejected").join("IMG_002.JPG");
+        assert!(apply_moved_paths_in_state(
+            &mut state,
+            &dir,
+            &[(other.path.clone(), sub_target.clone())]
+        ));
+        assert!(state.all.iter().any(|e| e.path == sub_target));
+        assert!(!state.all.iter().any(|e| e.path == other.path));
+        assert!(state.thumbs.contains_key(&sub_target));
+
+        // Move outside the open folder -> removed cleanly
+        let outside = PathBuf::from("/elsewhere/IMG_002.JPG");
+        assert!(apply_moved_paths_in_state(
+            &mut state,
+            &dir,
+            &[(sub_target.clone(), outside)]
+        ));
+        assert_eq!(state.all.len(), 2);
+        assert!(!state.thumbs.contains_key(&sub_target));
+    }
+
+    #[test]
+    fn context_target_path_resolution_survives_reorder_and_filtering() {
+        let dir = PathBuf::from("/tmp/ibis_context_test");
+        let mut file_a = entry(None);
+        file_a.path = dir.join("A.JPG");
+        file_a.format = "JPEG".into();
+        let mut file_b = entry(None);
+        file_b.path = dir.join("B.JPG");
+        file_b.format = "JPEG".into();
+
+        let mut state = State {
+            all: vec![file_b.clone()],
+            entries: vec![file_b.clone()],
+            ..Default::default()
+        };
+        state.positions.insert(file_b.path.clone(), 0);
+
+        let captured_path = file_b.path.to_string_lossy().into_owned();
+        assert_eq!(
+            resolve_entry_by_path(&state, &captured_path).map(|e| &e.path),
+            Some(&file_b.path)
+        );
+
+        // Simulate a background watcher rescan inserting file_a ahead of file_b at index 0.
+        state.all.insert(0, file_a.clone());
+        state.entries = vec![file_a.clone(), file_b.clone()];
+        state.positions.clear();
+        for (idx, entry) in state.entries.iter().enumerate() {
+            state.positions.insert(entry.path.clone(), idx);
+        }
+
+        // Resolving the captured path must still point to file_b, never file_a.
+        assert_eq!(state.entries[0].path, file_a.path);
+        assert_eq!(
+            resolve_entry_by_path(&state, &captured_path).map(|e| &e.path),
+            Some(&file_b.path)
+        );
+
+        // Even if a pending filter hides file_b from the projected list, it still resolves to file_b.
+        state.entries = vec![file_a.clone()];
+        state.positions.clear();
+        state.positions.insert(file_a.path.clone(), 0);
+        assert_eq!(
+            resolve_entry_by_path(&state, &captured_path).map(|e| &e.path),
+            Some(&file_b.path)
+        );
+
+        // Once removed from the catalog altogether, resolution returns None instead of hitting another file.
+        remove_paths_from_state(&mut state, std::slice::from_ref(&file_b.path));
+        assert!(resolve_entry_by_path(&state, &captured_path).is_none());
+    }
+}

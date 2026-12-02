@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Check & Test (Linux)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Cache LibRaw 0.22.2
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/libraw-cache
+          key: libraw-0.22.2-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('scripts/setup-linux-ci.sh') }}
+
+      - name: Install Linux build dependencies
+        env:
+          LIBRAW_CACHE_DIR: ${{ runner.temp }}/libraw-cache
+        run: bash scripts/setup-linux-ci.sh
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: ibis-v1
+          shared-key: linux-debug
+          cache-bin: false
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: CHECK_UI_PREVIEWS=1 cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Check scripts & desktop entry
+        run: |
+          shellcheck scripts/*.sh
+          desktop-file-validate packaging/ibis.desktop
+          python3 scripts/test-installers.py

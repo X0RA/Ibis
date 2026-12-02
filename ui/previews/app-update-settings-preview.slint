@@ -1,0 +1,20 @@
+import { ScrollView } from "std-widgets.slint";
+import { AppUpdateSettings } from "../pages/settings/app-update-settings.slint";
+// Development, up to date, checking, installable, manual, Windows, incomplete, downloading, password, installed, failed install and failed check.
+export component Preview inherits Window {
+    width:640px;height:800px;background:#0d0e10;
+    ScrollView { VerticalLayout { padding:16px;spacing:16px;
+        AppUpdateSettings { update-development:true;update-url:"https://github.com/X0RA/Ibis/releases/tag/v1.1.0";change-auto-update-check(value)=>{self.auto-update-check=value;} }
+        AppUpdateSettings { update-development:false;update-supported:true;update-status:"ibis is up to date (v1.0.0).";update-url:"https://github.com/X0RA/Ibis/releases/tag/v1.1.0";change-auto-update-check(value)=>{self.auto-update-check=value;} }
+        AppUpdateSettings { update-development:false;update-supported:true;update-busy:true;update-status:"Checking for updates…";update-url:"https://github.com/X0RA/Ibis/releases/tag/v1.1.0";change-auto-update-check(value)=>{self.auto-update-check=value;} }
+        AppUpdateSettings { update-development:false;update-supported:true;update-installable:true;update-latest:"v1.1.0";update-status:"ibis v1.1.0 is available.";update-url:"https://github.com/X0RA/Ibis/releases/tag/v1.1.0";change-auto-update-check(value)=>{self.auto-update-check=value;} }
+        AppUpdateSettings { update-development:false;update-supported:false;update-latest:"v1.1.0";update-status:"ibis v1.1.0 is available. Update this copy the same way you installed it.";update-url:"https://github.com/X0RA/Ibis/releases/tag/v1.1.0";change-auto-update-check(value)=>{self.auto-update-check=value;} }
+        AppUpdateSettings { update-development:false;update-supported:false;update-latest:"v1.1.0";update-status:"ibis v1.1.0 is available. Download it from the release page.";update-url:"https://github.com/X0RA/Ibis/releases/tag/v1.1.0";change-auto-update-check(value)=>{self.auto-update-check=value;} }
+        AppUpdateSettings { update-development:false;update-supported:true;update-latest:"v1.1.0";update-status:"Files for ibis v1.1.0 aren't ready yet. Try again later.";update-url:"https://github.com/X0RA/Ibis/releases/tag/v1.1.0";change-auto-update-check(value)=>{self.auto-update-check=value;} }
+        AppUpdateSettings { update-development:false;update-supported:true;update-busy:true;update-status:"Downloading release asset…";update-url:"https://github.com/X0RA/Ibis/releases/tag/v1.1.0";change-auto-update-check(value)=>{self.auto-update-check=value;} }
+        AppUpdateSettings { update-development:false;update-supported:true;update-busy:true;update-status:"Waiting for the system password dialog…";update-url:"https://github.com/X0RA/Ibis/releases/tag/v1.1.0";change-auto-update-check(value)=>{self.auto-update-check=value;} }
+        AppUpdateSettings { update-development:false;update-supported:true;update-installed:true;update-latest:"v1.1.0";update-status:"Installed v1.1.0. It will be used next time you open ibis.";update-url:"https://github.com/X0RA/Ibis/releases/tag/v1.1.0";change-auto-update-check(value)=>{self.auto-update-check=value;} }
+        AppUpdateSettings { update-development:false;update-supported:true;update-installable:true;update-latest:"v1.1.0";update-status:"Installation did not complete";update-error:"Installer failed: Download failed or exceeded its size/time limit. This longer message wraps across the card so its layout can be checked at narrower window widths.";update-url:"https://github.com/X0RA/Ibis/releases/tag/v1.1.0";change-auto-update-check(value)=>{self.auto-update-check=value;} }
+        AppUpdateSettings { update-development:false;update-supported:true;update-status:"Update check failed";update-error:"GitHub rate limit reached; try again later";update-url:"https://github.com/X0RA/Ibis/releases/tag/v1.1.0";change-auto-update-check(value)=>{self.auto-update-check=value;} }
+    } }
+}

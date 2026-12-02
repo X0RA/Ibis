@@ -1,0 +1,40 @@
+import { Theme } from "../theme.slint";
+export component Field inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <string> label:root.placeholder;
+    in property <image> icon;
+    in property <bool> show-clear: false;
+    in property <bool> active:root.text!="";
+    callback accepted();
+    callback edited(string);
+    private property <bool> has-icon: root.icon.width > 0;
+    private property <length> left-pad: root.has-icon ? 28px : 9px;
+    private property <length> right-pad: root.show-clear && root.text != "" ? 24px : 9px;
+    height:28px;min-width:60px;preferred-width:120px;
+    border-radius:6px;border-width:1px;border-color:input.has-focus ? Theme.accent : root.active ? Theme.selected-border : Theme.control-border;
+    background:root.active ? Theme.selected : Theme.raised;
+    forward-focus:input;
+    if root.has-icon: Image {
+        x:8px;y:(parent.height - 14px)/2;width:14px;height:14px;
+        source:root.icon;colorize:root.active ? #8cc2ff : Theme.muted;image-fit:contain;
+    }
+    if root.text=="": Text { x:root.left-pad;width:parent.width - root.left-pad - 9px;height:parent.height;text:root.placeholder;color:Theme.muted;font-size:12px;vertical-alignment:center;overflow:elide; }
+    input := TextInput {
+        x:root.left-pad;y:0px;width:parent.width - root.left-pad - root.right-pad;height:parent.height;
+        text <=> root.text;color:root.active ? #8cc2ff : Theme.foreground;font-size:12px;vertical-alignment:center;single-line:true;
+        selection-background-color:Theme.selected-border;selection-foreground-color:Theme.foreground;accessible-label:root.label;
+        accepted=>{root.accepted();}
+        edited=>{root.edited(self.text);}
+    }
+    if root.show-clear && root.text != "": Rectangle {
+        x: parent.width - 22px; y: 4px; width: 18px; height: 20px;
+        border-radius: 4px;
+        background: clear-touch.has-hover ? Theme.hover : transparent;
+        Text { text: "×"; color: clear-touch.has-hover ? Theme.foreground : Theme.muted; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
+        clear-touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.text = ""; root.edited(""); }
+        }
+    }
+}

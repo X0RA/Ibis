@@ -1,0 +1,26 @@
+import "../assets/fonts/Inter.ttf";
+import { HomePage } from "../pages/home-page.slint";
+
+export component HomePreview inherits Window {
+    default-font-family: "Inter";
+    width: 1400px;
+    height: 760px;
+
+    HomePage {
+        x: 0px;
+        y: 0px;
+        width: 840px;
+        height: 760px;
+        import-supported: true;
+        has-library: true;
+        current-folder: "/Pictures/Trips";
+    }
+    HomePage {
+        x: 848px;
+        y: 0px;
+        width: 552px;
+        height: 760px;
+        import-supported: false;
+        has-library: false;
+    }
+}

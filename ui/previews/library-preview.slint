@@ -1,0 +1,73 @@
+import "../assets/fonts/Inter.ttf";
+import { LibraryPage } from "../pages/library/library-page.slint";
+import { ImageRow, LibraryBand, FilterChip, ContextItem } from "../media-types.slint";
+export component LibraryPreview inherits Window {
+    default-font-family:"Inter";
+    width: 1550px; height: 1010px;
+    in property <[ImageRow]> rows:[
+        {index:0,band:0,path:"/Photos/Holiday.jpg",name:"Holiday.jpg",format:"JPEG",paired:true,rating:4,thumbnail:@image-url("fixtures/folder-thumbnail.svg"),date:"2026-10-27"},
+        {index:1,band:0,path:"/Photos/Clip.mp4",name:"Clip.mp4",format:"MP4",video:true,duration:"0:30",date:"2026-10-27"},
+    ];
+    in property <[FilterChip]> demo-chips:[
+        {key:"photos",label:"Photos"},
+        {key:"search",label:"\"sunset coastal lighthouse landscape panorama\""},
+        {key:"rating",label:"≥ 4★"},
+        {key:"dimensions",label:"W ≥ 1920 × H ≤ 4000px"},
+        {key:"camera",label:"Canon EOS R5"},
+        {key:"lens",label:"RF 24-70mm f/2.8L IS USM"},
+        {key:"format",label:"CR3"},
+        {key:"size",label:"≥ 10 MB"},
+        {key:"gps",label:"Has GPS"},
+    ];
+    function mock-context-info(path: string) -> ContextItem {
+        if path == "/Photos/Clip.mp4" {
+            return { path: path, name: "Clip.mp4", rating: 0, rejected: false, dimensions-label: "3840 × 2160", camera-label: "", format-label: "MP4" };
+        }
+        return { path: path, name: "Holiday.jpg", rating: 4, rejected: false, dimensions-label: "6000 × 4000", camera-label: "Canon EOS R5", format-label: "JPEG" };
+    }
+    in property <[ImageRow]> dup-rows:[
+        {index:0,band:0,path:"/Photos/Holiday.jpg",name:"Holiday.jpg",format:"JPEG",rating:4,thumbnail:@image-url("fixtures/folder-thumbnail.svg"),date:"2026-10-27",subtitle:"Trip/Originals",checked:false,copy-badge:false},
+        {index:1,band:0,path:"/Photos/Exports/Holiday (1).jpg",name:"Holiday (1).jpg",format:"JPEG",thumbnail:@image-url("fixtures/folder-thumbnail.svg"),date:"2026-10-27",subtitle:"Exports",checked:true,copy-badge:true},
+    ];
+    // Narrow (640×480 minimum window size) with drawer open in list mode
+    LibraryPage {
+        x:0px; y:0px; width:640px; height:480px;
+        grid:false; group-mode:0; sort-column:0; watch-paused:true;
+        select-mode:true; selected-count:1;
+        filters-open:true; filter-photos:true; active-chips:root.demo-chips; drawer-filter-count:4;
+        folder:"/Photos/Narrow"; images:root.rows;
+        bands:[{label:"27 October 2026",count:2,offset:0,size:80,cells:[root.rows[0]]},{offset:80,size:44,cells:[root.rows[1]]}];
+        visible-bands:[{label:"27 October 2026",count:2,offset:0,size:80,cells:[root.rows[0]]},{offset:80,size:44,cells:[root.rows[1]]}];
+        selected-index:0; visible-count:2; total-count:248;
+        context-item-info(path) => { return root.mock-context-info(path); }
+    }
+    // Medium (900px) Duplicate Mode with copy-named selection
+    LibraryPage {
+        x:650px; y:0px; width:900px; height:480px;
+        duplicate-mode:true; select-mode:true; selected-count:1;
+        duplicate-group-count:1; duplicate-file-count:2; duplicate-reclaimable:"4.2 MB reclaimable";
+        folder:"/Photos/Duplicates"; status:"2 duplicates in 1 group"; images:root.dup-rows;
+        bands:[{label:"Group 1 · 4.2 MB each (4.2 MB reclaimable)",count:2,offset:0,size:248,cells:root.dup-rows}];
+        visible-bands:[{label:"Group 1 · 4.2 MB each (4.2 MB reclaimable)",count:2,offset:0,size:248,cells:root.dup-rows}];
+        selected-index:0; visible-count:2; total-count:248;
+        context-item-info(path) => { return root.mock-context-info(path); }
+    }
+    // Wide (1550px) 2-row compact drawer
+    LibraryPage {
+        x:0px; y:490px; width:1550px; height:520px;
+        group-mode:0; sort-column:8; sort-descending:true;
+        filters-open:true; filter-photos:true; search-filter:"sunset coastal lighthouse landscape panorama"; rating-filter:4;
+        dim-width:"1920"; dim-width-op:2; dim-height:"4000"; dim-height-op:1;
+        camera-options:["All cameras","Canon EOS R5","Canon EOS R5 Mark II","FUJIFILM X-S10"]; camera-index:1;
+        lens-options:["All lenses","RF 24-70mm f/2.8L IS USM","35mm f/1.4"]; lens-index:1;
+        format-options:["All formats","CR3","JPEG","MP4"]; format-index:1;
+        size-min:"10"; gps-only:true;
+        active-chips:root.demo-chips; drawer-filter-count:8;
+        visible-count:2; total-count:248;
+        folder:"/Photos/WideDrawer"; images:root.rows;
+        bands:[{label:"27 October 2026",count:2,offset:0,size:248,cells:root.rows}];
+        visible-bands:[{label:"27 October 2026",count:2,offset:0,size:248,cells:root.rows}];
+        status:"2 of 248 items";
+        context-item-info(path) => { return root.mock-context-info(path); }
+    }
+}

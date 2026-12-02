@@ -1,0 +1,357 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths-ignore:
+      - '**/*.md'
+      - '.gitignore'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Override version (plain, e.g. 1.0.0). Blank = auto-bump."
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: Resolve version
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check for initial release
+        id: tags
+        if: >-
+          (github.event_name == 'push' && github.ref == 'refs/heads/main')
+          || (github.event_name == 'workflow_dispatch' && inputs.version == '')
+        run: |
+          if [ -z "$(git tag -l 'v*')" ]; then
+            echo "custom_tag=1.0.0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Bump version (auto-bump path only)
+        id: bump
+        if: >-
+          (github.event_name == 'push' && github.ref == 'refs/heads/main')
+          || (github.event_name == 'workflow_dispatch' && inputs.version == '')
+        uses: mathieudutour/github-tag-action@v7
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          default_bump: patch
+          tag_prefix: v
+          custom_tag: ${{ steps.tags.outputs.custom_tag }}
+
+      - name: Validate version and tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BUMP_VERSION: ${{ steps.bump.outputs.new_version }}
+          BUMP_TAG: ${{ steps.bump.outputs.new_tag }}
+          INPUT_VERSION: ${{ inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ] && [[ "$REF" == refs/tags/v* ]]; then
+            TAG="$REF_NAME"
+            VERSION="${TAG#v}"
+          elif [ -n "$INPUT_VERSION" ]; then
+            VERSION="$INPUT_VERSION"
+            TAG="v$INPUT_VERSION"
+          else
+            VERSION="$BUMP_VERSION"
+            TAG="$BUMP_TAG"
+          fi
+          if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || [ "$TAG" != "v$VERSION" ]; then
+            echo "Expected a release version X.Y.Z and matching vX.Y.Z tag." >&2
+            exit 1
+          fi
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; refusing to overwrite." >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    name: Build Linux
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cache LibRaw 0.22.2
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/libraw-cache
+          key: libraw-0.22.2-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('scripts/setup-linux-ci.sh') }}
+
+      - name: Install Linux build dependencies
+        env:
+          LIBRAW_CACHE_DIR: ${{ runner.temp }}/libraw-cache
+        run: bash scripts/setup-linux-ci.sh
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: ibis-v1
+          shared-key: linux-release
+          cache-bin: false
+
+      - name: Build and stage Linux binary
+        env:
+          IBIS_RELEASE_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked
+          test "$(target/release/ibis --version)" = "ibis $IBIS_RELEASE_VERSION"
+          mkdir -p dist
+          cp target/release/ibis dist/ibis-linux-x86_64
+          chmod +x dist/ibis-linux-x86_64
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: dist/ibis-linux-x86_64
+
+  build-windows:
+    name: Build Windows
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Prepare vcpkg binary cache
+        id: vcpkg
+        shell: pwsh
+        run: |
+          git -C $env:VCPKG_INSTALLATION_ROOT pull --ff-only
+          if ($LASTEXITCODE -ne 0) { throw 'Could not update vcpkg ports.' }
+          & "$env:VCPKG_INSTALLATION_ROOT/bootstrap-vcpkg.bat" -disableMetrics
+          if ($LASTEXITCODE -ne 0) { throw 'Could not bootstrap vcpkg.' }
+          "image=$env:ImageVersion" >> $env:GITHUB_OUTPUT
+          $cacheDir = Join-Path $env:RUNNER_TEMP 'vcpkg-binaries'
+          New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+          "VCPKG_BINARY_SOURCES=clear;files,$cacheDir,readwrite" >> $env:GITHUB_ENV
+
+      - name: Restore native dependency binaries
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/vcpkg-binaries
+          key: vcpkg-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.vcpkg.outputs.image }}-${{ hashFiles('scripts/powershell/setup-deps.ps1') }}
+          restore-keys: |
+            vcpkg-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.vcpkg.outputs.image }}-
+            vcpkg-v2-${{ runner.os }}-${{ runner.arch }}-
+            vcpkg-v1-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install Windows native dependencies
+        id: install-deps
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          function Get-CacheHash($dir) {
+            $names = @(Get-ChildItem -Path $dir -Recurse -File -ErrorAction SilentlyContinue |
+              Sort-Object FullName |
+              ForEach-Object { $_.Name })
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            try {
+              $bytes = [System.Text.Encoding]::UTF8.GetBytes(($names -join "`n"))
+              ([BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-', '').ToLowerInvariant().Substring(0, 16)
+            } finally {
+              $sha.Dispose()
+            }
+          }
+          $cacheDir = Join-Path $env:RUNNER_TEMP 'vcpkg-binaries'
+          $before = Get-CacheHash $cacheDir
+          ./scripts/powershell/setup-deps.ps1
+          $after = Get-CacheHash $cacheDir
+          $changed = if ($after -ne $before) { 'true' } else { 'false' }
+          "cache_changed=$changed" >> $env:GITHUB_OUTPUT
+          "cache_key=vcpkg-v2-$($env:RUNNER_OS)-$($env:RUNNER_ARCH)-${{ steps.vcpkg.outputs.image }}-$after" >> $env:GITHUB_OUTPUT
+          $mpvDir = Join-Path $env:GITHUB_WORKSPACE 'deps'
+          "LIB=$mpvDir;$env:LIB" >> $env:GITHUB_ENV
+          "MPV_DEV_DIR=$mpvDir" >> $env:GITHUB_ENV
+          "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" >> $env:GITHUB_ENV
+          "VCPKGRS_DYNAMIC=1" >> $env:GITHUB_ENV
+          "VCPKGRS_TRIPLET=x64-windows" >> $env:GITHUB_ENV
+
+      - name: Save native dependency binaries
+        if: steps.install-deps.outputs.cache_changed == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/vcpkg-binaries
+          key: ${{ steps.install-deps.outputs.cache_key }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: ibis-v1
+          shared-key: windows-release
+          cache-bin: false
+
+      - name: Build, stage, and package Windows assets
+        shell: pwsh
+        env:
+          IBIS_RELEASE_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo build failed.' }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\ibis.exe dist\ibis.exe
+          ./scripts/powershell/stage-windows-runtime.ps1 -BuildDir dist
+          ./scripts/powershell/test-windows-runtime.ps1 -BuildDir dist
+          $actual = & .\dist\ibis.exe --version
+          if ($LASTEXITCODE -ne 0 -or $actual -ne "ibis $env:IBIS_RELEASE_VERSION") {
+            throw "Binary version '$actual' does not match release $env:IBIS_RELEASE_VERSION"
+          }
+          Compress-Archive -Path dist/* -DestinationPath ibis-windows-x86_64.zip
+          Move-Item ibis-windows-x86_64.zip dist/
+          $iscc = (Get-Command 'ISCC.exe' -ErrorAction SilentlyContinue)?.Source
+          if (-not $iscc) {
+            $candidates = @()
+            if ($env:LOCALAPPDATA) { $candidates += Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe' }
+            if (${env:ProgramFiles(x86)}) { $candidates += Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe' }
+            if ($env:ProgramFiles) { $candidates += Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe' }
+            $iscc = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install Inno Setup (exit $LASTEXITCODE)." }
+          }
+          .\scripts\powershell\build-installer.ps1 -Version $env:IBIS_RELEASE_VERSION -BuildDir dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          compression-level: 0
+          path: |
+            dist/ibis-windows-x86_64.zip
+            dist/ibis-${{ needs.version.outputs.version }}-Setup.exe
+
+  build-macos:
+    name: Build macOS
+    needs: version
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install macOS build dependencies
+        env:
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+        run: brew install mpv libarchive libraw libheif jpeg-turbo libimobiledevice pkg-config ffmpeg dylibbundler
+
+      - name: Configure Homebrew library path
+        run: |
+          set -euo pipefail
+          BREW_PREFIX="$(brew --prefix)"
+          PKG_CONFIG_PATH="$(brew --prefix jpeg-turbo)/lib/pkgconfig:$(brew --prefix libarchive)/lib/pkgconfig:${BREW_PREFIX}/lib/pkgconfig${PKG_CONFIG_PATH:+:${PKG_CONFIG_PATH}}"
+          echo "LIBRARY_PATH=${BREW_PREFIX}/lib" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=${PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=14.0" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: ibis-v1
+          shared-key: macos-arm64-release
+          cache-bin: false
+
+      - name: Build and package macOS DMG
+        env:
+          IBIS_RELEASE_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target aarch64-apple-darwin
+          test "$(target/aarch64-apple-darwin/release/ibis --version)" = "ibis $IBIS_RELEASE_VERSION"
+          bash scripts/package-macos.sh target/aarch64-apple-darwin/release/ibis "$IBIS_RELEASE_VERSION" dist/ibis-macos-arm64.dmg
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          compression-level: 0
+          path: dist/ibis-macos-arm64.dmg
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    needs: [version, build-linux, build-windows, build-macos]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.version.outputs.tag }}
+          VERSION: ${{ needs.version.outputs.version }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          assets=(
+            "release-assets/ibis-linux-x86_64"
+            "release-assets/ibis-macos-arm64.dmg"
+            "release-assets/ibis-windows-x86_64.zip"
+            "release-assets/ibis-${VERSION}-Setup.exe"
+          )
+          for f in "${assets[@]}"; do test -s "$f"; done
+          for f in packaging/ibis.desktop ui/assets/appicon.png scripts/check-linux-deps.sh packaging/README.md; do
+            test -s "$f"
+          done
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          Installation and dependency instructions: https://github.com/${GH_REPO}/blob/${TAG}/packaging/README.md
+
+          Linux
+
+          \`\`\`sh
+          curl -fsSL https://raw.githubusercontent.com/${GH_REPO}/${COMMIT}/scripts/install-linux.sh | bash -s -- ${GH_REPO} /usr/local ${TAG}
+          \`\`\`
+
+          Apple Silicon macOS
+
+          \`\`\`sh
+          curl -fsSL https://raw.githubusercontent.com/${GH_REPO}/${COMMIT}/scripts/install-macos.sh | bash -s -- ${GH_REPO} ${TAG}
+          \`\`\`
+          EOF
+          gh release create "$TAG" \
+            --title "$VERSION" \
+            --target "$COMMIT" \
+            --generate-notes \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            "${assets[@]}"

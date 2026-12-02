@@ -1,0 +1,84 @@
+import "../assets/fonts/Inter.ttf";
+import { ImportBrowserPage } from "../pages/import/import-browser-page.slint";
+import { ImportMediaRow } from "../pages/import/import-types.slint";
+
+export component ImportBrowserPreview inherits Window {
+    default-font-family: "Inter";
+    width: 1400px;
+    height: 920px;
+
+    in property <[ImportMediaRow]> sample-rows: [
+        {
+            items: [
+                {
+                    id: "sample://1",
+                    name: "SAMPLE_0001.JPG",
+                    details: "Photo · 12/03/2026 · 4.2 MB",
+                    video: false,
+                    selected: true,
+                    has-thumbnail: false,
+                    preview-pending: false,
+                },
+                {
+                    id: "sample://2",
+                    name: "SAMPLE_0002.MOV",
+                    details: "Video · 12/03/2026 · 28.4 MB",
+                    video: true,
+                    selected: false,
+                    has-thumbnail: false,
+                    preview-pending: false,
+                },
+            ]
+        }
+    ];
+
+    ImportBrowserPage {
+        x: 0px;
+        y: 0px;
+        width: 1400px;
+        height: 456px;
+        device-name: "Sample Camera";
+        phone-browser: false;
+        loading: false;
+        total-count: 2;
+        match-count: 2;
+        selected-count: 1;
+        page-number: 1;
+        page-count: 1;
+        media-rows: root.sample-rows;
+    }
+
+    ImportBrowserPage {
+        x: 0px;
+        y: 464px;
+        width: 700px;
+        height: 456px;
+        device-name: "Sample Camera";
+        total-count: 12;
+        match-count: 12;
+        selected-count: 12;
+        media-rows: root.sample-rows;
+        import-setup-open: true;
+        import-dest: "/Pictures/Imports";
+        import-subfolder-mode: 2;
+        import-example-path: "/Pictures/Imports/2026/03/SAMPLE_0001.JPG";
+    }
+
+    ImportBrowserPage {
+        x: 704px;
+        y: 464px;
+        width: 696px;
+        height: 456px;
+        device-name: "Sample Camera";
+        total-count: 12;
+        match-count: 12;
+        selected-count: 12;
+        media-rows: root.sample-rows;
+        conflict-open: true;
+        conflict-file-name: "SAMPLE_0001.JPG";
+        conflict-target-path: "/Pictures/Imports/2026/03/SAMPLE_0001.JPG";
+        conflict-renamed-name: "SAMPLE_0001_1.JPG";
+        conflict-sizes: "Incoming: 4.2 MB · Existing: 3.9 MB";
+        conflict-remaining: 4;
+    }
+}

@@ -1,0 +1,107 @@
+import { Icons } from "../../icons.slint";
+import { Theme } from "../../theme.slint";
+import { ImportMediaItem } from "import-types.slint";
+
+export component ImportTile inherits Rectangle {
+    in property <ImportMediaItem> item;
+    callback toggle(bool);
+    callback open();
+    private property <bool> shift-on-click: false;
+    height: 212px;
+    background: root.item.selected ? Theme.selected : touch.has-hover ? Theme.hover : Theme.surface;
+    border-radius: 8px;
+    border-width: root.item.selected ? 1.5px : 1px;
+    border-color: root.item.selected ? Theme.accent : touch.has-hover ? Theme.control-border : Theme.border;
+
+    VerticalLayout {
+        padding: 8px;
+        spacing: 6px;
+        Rectangle {
+            height: 142px;
+            background: Theme.canvas;
+            border-radius: 5px;
+            clip: true;
+            if root.item.has-thumbnail: Image {
+                width: parent.width;
+                height: parent.height;
+                source: root.item.thumbnail;
+                image-fit: contain;
+            }
+            if !root.item.has-thumbnail: Text {
+                text: root.item.preview-pending ? "Loading preview…" : "No device preview";
+                font-size: 11px;
+                color: Theme.muted;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            // Kind badge
+            Rectangle {
+                x: parent.width - self.width - 6px;
+                y: 6px;
+                width: kind-text.preferred-width + 12px;
+                height: 20px;
+                background: #0d0e10cc;
+                border-radius: 4px;
+                border-width: 1px;
+                border-color: Theme.border;
+                kind-text := Text {
+                    x: 6px;
+                    height: parent.height;
+                    text: root.item.video ? "VIDEO" : "PHOTO";
+                    color: root.item.video ? Theme.accent : Theme.secondary;
+                    font-size: 10px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+            }
+            // Selection indicator badge
+            Rectangle {
+                x: 6px;
+                y: 6px;
+                width: 22px;
+                height: 22px;
+                border-radius: 5px;
+                background: root.item.selected ? Theme.accent : #0d0e10bb;
+                border-width: 1px;
+                border-color: root.item.selected ? Theme.accent : Theme.control-border;
+                if root.item.selected: Image {
+                    x: 4px;
+                    y: 4px;
+                    width: 14px;
+                    height: 14px;
+                    source: Icons.check;
+                    colorize: #0d0e10;
+                    image-fit: contain;
+                }
+            }
+        }
+        Text {
+            text: root.item.name;
+            font-size: 12px;
+            font-weight: 500;
+            color: Theme.foreground;
+            overflow: elide;
+        }
+        Text {
+            text: root.item.details;
+            font-size: 11px;
+            color: Theme.muted;
+            overflow: elide;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        pointer-event(event) => {
+            if event.button == PointerEventButton.left {
+                if event.kind == PointerEventKind.down {
+                    root.shift-on-click = event.modifiers.shift;
+                } else if event.kind == PointerEventKind.up {
+                    root.shift-on-click = root.shift-on-click || event.modifiers.shift;
+                }
+            }
+        }
+        clicked => { root.toggle(root.shift-on-click); }
+        double-clicked => { root.open(); }
+    }
+}

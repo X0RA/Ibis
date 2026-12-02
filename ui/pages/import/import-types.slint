@@ -1,0 +1,27 @@
+export struct DeviceInfo {
+    locator: string,
+    name: string,
+    kind: string,
+    phone: bool,
+}
+
+export struct ImportMediaItem {
+    id: string,
+    name: string,
+    details: string,
+    video: bool,
+    selected: bool,
+    has-thumbnail: bool,
+    preview-pending: bool,
+    thumbnail: image,
+}
+
+export struct ImportMediaRow {
+    items: [ImportMediaItem],
+}
+
+export struct SourceAppChoice {
+    id: string,
+    label: string,
+    bundle: string,
+}

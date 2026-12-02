@@ -1,0 +1,854 @@
+use super::{
+    LibraryCtx,
+    catalog::{self, Edit},
+    filter::refresh_filter_options,
+    projection::{project_with_selection, selection, update_row},
+    sorting,
+    watcher::{
+        SuppressGuard, TrashUndoEntry, UndoAction, WATCH_SUPPRESS_TTL, WatcherSuppressor,
+        exiftool_temp_path,
+    },
+};
+use crate::app::{
+    AppWindow, ContextItem, State, file_actions, organize,
+    state::{
+        apply_moved_paths_in_state, remove_paths_from_state, resolve_entry_by_path,
+        restore_entries_in_state,
+    },
+};
+use crate::media::ImageEntry;
+use slint::ComponentHandle;
+use std::{
+    cell::RefCell,
+    path::PathBuf,
+    rc::Rc,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+pub(super) fn wire_actions(w: &AppWindow, ctx: &LibraryCtx) {
+    let state = &ctx.state;
+    let operation = &ctx.operation;
+    let suppressor = &ctx.suppressor;
+    let undo = &ctx.undo;
+    let clipboard = &ctx.clipboard;
+    let viewer = &ctx.viewer;
+    {
+        let weak = w.as_weak();
+        let s = state.clone();
+        let operation = operation.clone();
+        let suppressor = suppressor.clone();
+        w.on_set_rating(move |rating| {
+            if let Some(w) = weak.upgrade() {
+                if w.get_viewer_from_import() {
+                    return;
+                }
+                if operation.get() {
+                    notice(&w, Err("File operation in progress".into()));
+                    return;
+                }
+                edit(&w, &s, &suppressor, None, true, |e| {
+                    e.rating = rating.clamp(0, 5);
+                });
+            }
+        });
+    }
+    {
+        let s = state.clone();
+        w.on_context_item_info(move |path| {
+            let s = s.lock().unwrap();
+            let Some(entry) = resolve_entry_by_path(&s, path.as_str()) else {
+                return ContextItem::default();
+            };
+            let edit = s.edits.get(&entry.path).cloned().unwrap_or_default();
+            let name = entry
+                .path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let dimensions_label = catalog::dimensions(entry)
+                .map(|(w, h)| format!("{w} × {h}"))
+                .unwrap_or_default();
+            let camera_label = catalog::camera_label(entry);
+            let format_label = entry.format.trim().to_string();
+            ContextItem {
+                path: entry.path.to_string_lossy().as_ref().into(),
+                name: name.into(),
+                rating: edit.rating,
+                rejected: edit.rejected,
+                dimensions_label: dimensions_label.into(),
+                camera_label: camera_label.into(),
+                format_label: format_label.into(),
+            }
+        });
+    }
+    {
+        let weak = w.as_weak();
+        let s = state.clone();
+        w.on_context_open(move |path| {
+            let Some(w) = weak.upgrade() else { return };
+            let index = {
+                let s = s.lock().unwrap();
+                let target = std::path::Path::new(path.as_str());
+                s.positions
+                    .get(target)
+                    .copied()
+                    .filter(|&i| s.entries.get(i).is_some_and(|e| e.path == target))
+            };
+            if let Some(index) = index {
+                w.set_library_selection(index as i32);
+                w.invoke_open_photo(index as i32);
+            }
+        });
+    }
+    {
+        let weak = w.as_weak();
+        let s = state.clone();
+        let operation = operation.clone();
+        let suppressor = suppressor.clone();
+        w.on_context_rate(move |path, rating| {
+            let Some(w) = weak.upgrade() else { return };
+            if operation.get() {
+                notice(&w, Err("File operation in progress".into()));
+                return;
+            }
+            let target = {
+                let s = s.lock().unwrap();
+                resolve_entry_by_path(&s, path.as_str()).map(|e| e.path.clone())
+            };
+            if let Some(path) = target {
+                edit(&w, &s, &suppressor, Some(path), true, |e| {
+                    e.rating = rating.clamp(0, 5);
+                });
+            }
+        });
+    }
+    {
+        let weak = w.as_weak();
+        let s = state.clone();
+        let operation = operation.clone();
+        let suppressor = suppressor.clone();
+        w.on_context_toggle_reject(move |path| {
+            let Some(w) = weak.upgrade() else { return };
+            if operation.get() {
+                notice(&w, Err("File operation in progress".into()));
+                return;
+            }
+            let target = {
+                let s = s.lock().unwrap();
+                resolve_entry_by_path(&s, path.as_str()).map(|e| e.path.clone())
+            };
+            if let Some(path) = target {
+                edit(&w, &s, &suppressor, Some(path), true, |e| {
+                    e.rejected = !e.rejected;
+                });
+            }
+        });
+    }
+    {
+        let weak = w.as_weak();
+        let s = state.clone();
+        let operation = operation.clone();
+        let suppressor = suppressor.clone();
+        w.on_context_rotate(move |path| {
+            let Some(w) = weak.upgrade() else { return };
+            if operation.get() {
+                notice(&w, Err("File operation in progress".into()));
+                return;
+            }
+            let target = {
+                let s = s.lock().unwrap();
+                resolve_entry_by_path(&s, path.as_str()).map(|e| e.path.clone())
+            };
+            if let Some(path) = target {
+                edit(&w, &s, &suppressor, Some(path), false, |e| {
+                    e.rotation = (e.rotation + 1) % 4;
+                });
+            }
+        });
+    }
+
+    {
+        let weak = w.as_weak();
+        let s = state.clone();
+        let undo = undo.clone();
+        let busy = operation.clone();
+        let clipboard = clipboard.clone();
+        let suppressor = suppressor.clone();
+        w.on_context_action(move |action, path| {
+            let Some(w) = weak.upgrade() else { return };
+            if busy.get() || s.lock().unwrap().metadata_busy {
+                w.set_action_status("File operation in progress…".into());
+                return;
+            }
+            let (entry, prev_index) = {
+                let s = s.lock().unwrap();
+                let Some(entry) = resolve_entry_by_path(&s, path.as_str()).cloned() else {
+                    return;
+                };
+                let prev_index = s.positions.get(&entry.path).copied();
+                (entry, prev_index)
+            };
+            match action.as_str() {
+                "copy-path" => {
+                    let result = copy_text_to_clipboard(&clipboard, &entry.path.to_string_lossy());
+                    notice(&w, result.map(|_| "Copied path".to_string()));
+                    if w.get_viewer_open() {
+                        w.invoke_focus_viewer();
+                    } else {
+                        w.invoke_focus_library();
+                    }
+                }
+                "reveal" => {
+                    notice(
+                        &w,
+                        file_actions::reveal(&entry.path).map(|_| "Opened in file manager".into()),
+                    );
+                }
+                "trash" => {
+                    trash_entry(&w, &s, &undo, &busy, &suppressor, entry, prev_index);
+                }
+                _ => {}
+            }
+        });
+    }
+    {
+        let weak = w.as_weak();
+        let s = state.clone();
+        let undo = undo.clone();
+        let busy = operation.clone();
+        let clipboard = clipboard.clone();
+        let suppressor = suppressor.clone();
+        let viewer = viewer.clone();
+        w.on_action(move |action| {
+            let Some(w) = weak.upgrade() else { return };
+            let action = action.as_str();
+            if w.get_viewer_from_import() {
+                if action == "rotate" {
+                    let turns = (w.get_rotation() + 1) % 4;
+                    w.set_rotation(turns);
+                    if w.get_is_video() {
+                        w.invoke_video_rotate(turns);
+                    }
+                    w.invoke_focus_viewer();
+                    return;
+                }
+                if action == "copy-image" {
+                    let result = (|| -> Result<(), String> {
+                        let mut cb = clipboard.borrow_mut();
+                        if cb.is_none() {
+                            *cb = Some(arboard::Clipboard::new().map_err(|e| e.to_string())?);
+                        }
+                        let cb = cb.as_mut().unwrap();
+                        let pixels = w.get_photo().to_rgba8().ok_or("Image is still loading")?;
+                        let im = image::RgbaImage::from_raw(
+                            pixels.width(),
+                            pixels.height(),
+                            pixels.as_bytes().to_vec(),
+                        )
+                        .ok_or("Invalid image")?;
+                        let im = match w.get_rotation() {
+                            1 => image::imageops::rotate90(&im),
+                            2 => image::imageops::rotate180(&im),
+                            3 => image::imageops::rotate270(&im),
+                            _ => im,
+                        };
+                        cb.set_image(arboard::ImageData {
+                            width: im.width() as usize,
+                            height: im.height() as usize,
+                            bytes: std::borrow::Cow::Owned(im.into_raw()),
+                        })
+                        .map_err(|e| e.to_string())
+                    })();
+                    notice(&w, result.map(|_| "Copied image".to_string()));
+                    w.invoke_focus_viewer();
+                }
+                return;
+            }
+            if busy.get() || s.lock().unwrap().metadata_busy {
+                w.set_action_status("File operation in progress…".into());
+                return;
+            }
+            if action == "rotate" {
+                edit(&w, &s, &suppressor, None, false, |e| {
+                    e.rotation = (e.rotation + 1) % 4
+                });
+                if w.get_viewer_open() {
+                    w.invoke_focus_viewer();
+                } else {
+                    w.invoke_focus_library();
+                }
+                return;
+            }
+            if action == "reject" {
+                edit(&w, &s, &suppressor, None, true, |e| {
+                    e.rejected = !e.rejected
+                });
+                if w.get_viewer_open() {
+                    w.invoke_focus_viewer();
+                } else {
+                    w.invoke_focus_library();
+                }
+                return;
+            }
+            let entry = {
+                let s = s.lock().unwrap();
+                if w.get_viewer_open() {
+                    s.active
+                        .as_ref()
+                        .and_then(|p| s.all.iter().find(|e| &e.path == p))
+                        .cloned()
+                } else {
+                    usize::try_from(w.get_library_selection())
+                        .ok()
+                        .and_then(|i| s.entries.get(i))
+                        .cloned()
+                }
+            };
+            if action == "pair" {
+                let mut s = s.lock().unwrap();
+                let paired = s
+                    .active
+                    .as_ref()
+                    .and_then(|p| s.pairs.get(p))
+                    .and_then(|p| s.all.iter().find(|e| &e.path == p))
+                    .cloned();
+                if let Some(entry) = paired {
+                    s.active = Some(entry.path.clone());
+                    selection(&w, &mut s, &entry);
+                    w.set_photo_title(
+                        entry
+                            .path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .as_ref()
+                            .into(),
+                    );
+                    w.set_photo_revision(w.get_photo_revision().wrapping_add(1));
+                    viewer.open(&w, &entry, vec![], w.get_full_quality());
+                    w.invoke_focus_viewer();
+                }
+                return;
+            }
+            if action == "copy-path" || action == "copy-image" {
+                let Some(entry) = entry else { return };
+                let result = if action == "copy-path" {
+                    copy_text_to_clipboard(&clipboard, &entry.path.to_string_lossy())
+                } else {
+                    (|| -> Result<(), String> {
+                        let mut cb = clipboard.borrow_mut();
+                        if cb.is_none() {
+                            *cb = Some(arboard::Clipboard::new().map_err(|e| e.to_string())?);
+                        }
+                        let cb = cb.as_mut().unwrap();
+                        let pixels = w.get_photo().to_rgba8().ok_or("Image is still loading")?;
+                        let im = image::RgbaImage::from_raw(
+                            pixels.width(),
+                            pixels.height(),
+                            pixels.as_bytes().to_vec(),
+                        )
+                        .ok_or("Invalid image")?;
+                        let im = match w.get_rotation() {
+                            1 => image::imageops::rotate90(&im),
+                            2 => image::imageops::rotate180(&im),
+                            3 => image::imageops::rotate270(&im),
+                            _ => im,
+                        };
+                        cb.set_image(arboard::ImageData {
+                            width: im.width() as usize,
+                            height: im.height() as usize,
+                            bytes: std::borrow::Cow::Owned(im.into_raw()),
+                        })
+                        .map_err(|e| e.to_string())
+                    })()
+                };
+                notice(
+                    &w,
+                    result.map(|_| {
+                        if action == "copy-path" {
+                            "Copied path"
+                        } else {
+                            "Copied image"
+                        }
+                        .to_string()
+                    }),
+                );
+                if w.get_viewer_open() {
+                    w.invoke_focus_viewer();
+                } else {
+                    w.invoke_focus_library();
+                }
+                return;
+            }
+            if action == "reveal" {
+                if let Some(entry) = entry {
+                    notice(
+                        &w,
+                        file_actions::reveal(&entry.path).map(|_| "Opened in file manager".into()),
+                    );
+                }
+                return;
+            }
+            if action == "undo" {
+                let peek_organize = {
+                    let stack = undo.borrow();
+                    match stack.last() {
+                        None => {
+                            notice(&w, Ok("Nothing to undo".into()));
+                            return;
+                        }
+                        Some(UndoAction::Organize(rec)) => Some((
+                            rec.action == organize::OrganizeAction::Copy,
+                            rec.items.len(),
+                            rec.destination.to_string_lossy().into_owned(),
+                        )),
+                        Some(UndoAction::Trash(_)) => None,
+                    }
+                };
+                if let Some((is_copy, count, dest)) = peek_organize {
+                    if w.get_viewer_open() {
+                        w.invoke_close_photo();
+                    }
+                    w.set_undo_confirm_is_copy(is_copy);
+                    w.set_undo_confirm_count(count as i32);
+                    w.set_undo_confirm_destination(dest.into());
+                    let detail = if is_copy {
+                        format!(
+                            "Remove {count} unmodified {} from the destination folder? Original files will not be touched.",
+                            if count == 1 { "copy" } else { "copies" }
+                        )
+                    } else {
+                        format!(
+                            "Move {count} {} back to original folders? Any file whose original path is now occupied will be skipped.",
+                            if count == 1 { "file" } else { "files" }
+                        )
+                    };
+                    w.set_undo_confirm_detail(detail.into());
+                    w.set_undo_confirm_open(true);
+                    return;
+                }
+                let Some(UndoAction::Trash(batch)) = undo.borrow_mut().pop() else {
+                    return;
+                };
+                busy.set(true);
+                let weak_done = w.as_weak();
+                let s_done = s.clone();
+                let undo_done = undo.clone();
+                let busy_done = busy.clone();
+                let sup_worker = suppressor.clone();
+                let all_paths: Vec<PathBuf> =
+                    batch.iter().map(|r| r.entry.path.clone()).collect();
+                let guard = SuppressGuard::new(sup_worker, all_paths, WATCH_SUPPRESS_TTL);
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _guard = guard;
+                    let mut restored = Vec::new();
+                    let mut remaining = Vec::new();
+                    let mut first_error = None;
+                    for record in batch.into_iter().rev() {
+                        // Restore collision errors never overwrite an existing file.
+                        match file_actions::undo(record.items.clone()) {
+                            Ok(()) => restored.push(record),
+                            Err(err) => {
+                                if first_error.is_none() {
+                                    first_error = Some(err);
+                                }
+                                remaining.push(record);
+                            }
+                        }
+                    }
+                    let _ = tx.send((restored, remaining, first_error));
+                });
+                crate::app::poll_channel_25ms(weak_done, rx, move |w, (restored, mut remaining, first_error)| {
+                    busy_done.set(false);
+                    let current_folder = PathBuf::from(w.get_folder().as_str());
+                    let restored_count = restored.len();
+                    let mut restored_in_folder = Vec::new();
+                    let mut last_path = None;
+                    for record in restored {
+                        if current_folder == record.folder {
+                            last_path = Some(record.entry.path.clone());
+                            restored_in_folder.push((record.entry, record.edit));
+                        }
+                    }
+                    if !restored_in_folder.is_empty() {
+                        let mut s = s_done.lock().unwrap();
+                        restore_entries_in_state(&mut s, restored_in_folder);
+                        refresh_filter_options(&w, &mut s);
+                        project_with_selection(&w, &mut s, last_path, None);
+                    }
+                    if !remaining.is_empty() {
+                        remaining.reverse();
+                        undo_done.borrow_mut().push(UndoAction::Trash(remaining));
+                        notice(
+                            &w,
+                            Err(first_error
+                                .unwrap_or_else(|| "Could not restore all files".into())),
+                        );
+                    } else {
+                        let count = restored_count.max(1);
+                        notice(
+                            &w,
+                            Ok(if count == 1 {
+                                "Restored from trash".into()
+                            } else {
+                                format!("Restored {count} files from trash")
+                            }),
+                        );
+                    }
+                });
+                return;
+            }
+            if action == "trash" {
+                if !w.get_viewer_open() && s.lock().unwrap().selection.active {
+                    return;
+                }
+                let Some(entry) = entry else { return };
+                let prev_index = usize::try_from(w.get_library_selection()).ok();
+                trash_entry(&w, &s, &undo, &busy, &suppressor, entry, prev_index);
+                return;
+            }
+            if action == "move-rejected" {
+                let files = {
+                    let s = s.lock().unwrap();
+                    s.all
+                        .iter()
+                        .filter(|e| s.edits.get(&e.path).is_some_and(|x| x.rejected))
+                        .map(|e| e.path.clone())
+                        .collect::<Vec<_>>()
+                };
+                if files.is_empty() {
+                    notice(&w, Ok("No rejected files".into()));
+                    return;
+                }
+                let prev_index = usize::try_from(w.get_library_selection()).ok();
+                busy.set(true);
+                let weak = w.as_weak();
+                let s = s.clone();
+                let busy = busy.clone();
+                let suppressor = suppressor.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let Some(folder) = rfd::FileDialog::new()
+                        .set_title(format!("Move {} rejected files to folder", files.len()))
+                        .pick_folder()
+                    else {
+                        let _ = tx.send((Vec::new(), Ok("Move cancelled".into())));
+                        return;
+                    };
+                    let mut moved_paths = Vec::new();
+                    let mut errors = Vec::new();
+                    for source in files {
+                        let mut suppressed = vec![source.clone()];
+                        if let Some(name) = source.file_name() {
+                            suppressed.push(folder.join(name));
+                        }
+                        let _guard =
+                            SuppressGuard::new(suppressor.clone(), suppressed, WATCH_SUPPRESS_TTL);
+                        match file_actions::move_file(&source, &folder) {
+                            Ok(target) => {
+                                let target = crate::paths::canonicalize(&target).unwrap_or(target);
+                                catalog::migrate_ibis_records(&source, &target, false);
+                                moved_paths.push((source, target));
+                            }
+                            Err(e) => errors.push(format!("{}: {e}", source.display())),
+                        }
+                    }
+                    let moved = moved_paths.len();
+                    let _ = tx.send((
+                        moved_paths,
+                        Ok(format!(
+                            "Moved {moved} files{}",
+                            if errors.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" · {} failures: {}", errors.len(), errors.join("; "))
+                            }
+                        )),
+                    ));
+                });
+                crate::app::poll_channel_25ms(weak, rx, move |w, (moved_paths, result)| {
+                    busy.set(false);
+                    if !moved_paths.is_empty() {
+                        let current_folder = PathBuf::from(w.get_folder().as_str());
+                        let mut s = s.lock().unwrap();
+                        if apply_moved_paths_in_state(&mut s, &current_folder, &moved_paths) {
+                            refresh_filter_options(&w, &mut s);
+                            project_with_selection(&w, &mut s, None, prev_index);
+                        }
+                    }
+                    notice(&w, result);
+                });
+            }
+        });
+    }
+}
+
+fn rating_or_cull_affects_view(s: &State) -> bool {
+    s.filter.rating > 0
+        || s.filter.rating_mode == 2
+        || s.filter.rejected_mode != 0
+        || matches!(s.sort_column, sorting::Column::Rating)
+}
+
+fn edit(
+    w: &AppWindow,
+    state: &Arc<Mutex<State>>,
+    suppressor: &Arc<Mutex<WatcherSuppressor>>,
+    target: Option<PathBuf>,
+    metadata_change: bool,
+    change: impl FnOnce(&mut Edit),
+) {
+    let mut s = state.lock().unwrap();
+    if s.metadata_busy {
+        notice(
+            w,
+            Err("Wait for the current file operation to finish".into()),
+        );
+        return;
+    }
+    let Some(path) = target.or_else(|| s.active.clone()) else {
+        return;
+    };
+    let old = s.edits.get(&path).cloned().unwrap_or_default();
+    let mut edited = old.clone();
+    change(&mut edited);
+    if metadata_change && s.settings.write_metadata {
+        if edited.rating != old.rating {
+            edited.rejected = false;
+        }
+        if edited.rejected {
+            edited.rating = 0;
+        }
+        let value = if edited.rejected { -1 } else { edited.rating };
+        s.metadata_busy = true;
+        w.set_edit_busy(true);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let file = path.clone();
+        let guard = SuppressGuard::new(
+            suppressor.clone(),
+            vec![file.clone(), exiftool_temp_path(&file)],
+            WATCH_SUPPRESS_TTL,
+        );
+        std::thread::spawn(move || {
+            let _guard = guard;
+            let _ = tx.send(crate::media::metadata::write_rating(&file, value));
+        });
+        let state = state.clone();
+        crate::app::poll_channel_25ms(w.as_weak(), rx, move |w, result| {
+            let mut s = state.lock().unwrap();
+            s.metadata_busy = false;
+            w.set_edit_busy(false);
+            match result {
+                Ok(()) => {
+                    s.metadata_epoch += 1;
+                    let epoch = s.metadata_epoch;
+                    s.metadata_writes.insert(path.clone(), (epoch, value));
+                    for entry in &mut s.all {
+                        if entry.path == path {
+                            entry.metadata["Rating"] = serde_json::json!(value);
+                            entry.metadata["XMP-xmp:Rating"] = serde_json::json!(value);
+                        }
+                    }
+                    for entry in &mut s.entries {
+                        if entry.path == path {
+                            entry.metadata["Rating"] = serde_json::json!(value);
+                            entry.metadata["XMP-xmp:Rating"] = serde_json::json!(value);
+                        }
+                    }
+                    if s.all.iter().any(|e| e.path == path) {
+                        let prev_index = s.positions.get(&path).copied();
+                        s.edits.insert(path.clone(), edited.clone());
+                        if !w.get_viewer_open() && rating_or_cull_affects_view(&s) {
+                            project_with_selection(&w, &mut s, Some(path.clone()), prev_index);
+                        } else {
+                            update_row(&w, &s, &path);
+                        }
+                    }
+                    if s.active.as_ref() == Some(&path) {
+                        w.set_rating(edited.rating);
+                        w.set_rejected(edited.rejected);
+                    }
+                    notice(&w, Ok("Saved to file metadata".into()));
+                }
+                Err(error) => notice(&w, Err(error)),
+            }
+        });
+    } else {
+        let result = if metadata_change {
+            edited.save(&path)
+        } else {
+            edited.save_rotation(&path)
+        };
+        if let Err(error) = result {
+            notice(w, Err(error));
+            return;
+        }
+        if s.active.as_ref() == Some(&path) {
+            w.set_rating(edited.rating);
+            w.set_rejected(edited.rejected);
+            w.set_rotation(edited.rotation);
+            if !metadata_change && w.get_is_video() {
+                w.invoke_video_rotate(edited.rotation);
+            }
+        }
+        let prev_index = s.positions.get(&path).copied();
+        s.edits.insert(path.clone(), edited);
+        if !w.get_viewer_open() && metadata_change && rating_or_cull_affects_view(&s) {
+            project_with_selection(w, &mut s, Some(path), prev_index);
+        } else {
+            update_row(w, &s, &path);
+        }
+    }
+}
+
+pub(crate) fn notice(w: &AppWindow, result: Result<String, String>) {
+    let message = match result {
+        Ok(s) => s,
+        Err(e) => format!("Could not complete action: {e}"),
+    };
+    let id = w.get_notice_id().wrapping_add(1);
+    w.set_notice_id(id);
+    w.set_action_status(message.into());
+    let weak = w.as_weak();
+    slint::Timer::single_shot(Duration::from_secs(4), move || {
+        if let Some(w) = weak.upgrade()
+            && w.get_notice_id() == id
+        {
+            w.set_action_status("".into());
+        }
+    });
+}
+
+fn copy_text_to_clipboard(
+    clipboard: &Rc<RefCell<Option<arboard::Clipboard>>>,
+    text: &str,
+) -> Result<(), String> {
+    let mut cb = clipboard.borrow_mut();
+    if cb.is_none() {
+        *cb = Some(arboard::Clipboard::new().map_err(|e| e.to_string())?);
+    }
+    cb.as_mut()
+        .unwrap()
+        .set_text(text)
+        .map_err(|e| e.to_string())
+}
+
+fn trash_entry(
+    w: &AppWindow,
+    s: &Arc<Mutex<State>>,
+    undo: &Rc<RefCell<Vec<UndoAction>>>,
+    busy: &Rc<std::cell::Cell<bool>>,
+    suppressor: &Arc<Mutex<WatcherSuppressor>>,
+    entry: ImageEntry,
+    prev_index: Option<usize>,
+) {
+    trash_entries(w, s, undo, busy, suppressor, vec![entry], prev_index);
+}
+
+pub(super) fn trash_entries(
+    w: &AppWindow,
+    s: &Arc<Mutex<State>>,
+    undo: &Rc<RefCell<Vec<UndoAction>>>,
+    busy: &Rc<std::cell::Cell<bool>>,
+    suppressor: &Arc<Mutex<WatcherSuppressor>>,
+    entries: Vec<ImageEntry>,
+    prev_index: Option<usize>,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    w.set_slideshow(false);
+    if w.get_viewer_open() {
+        w.invoke_close_photo();
+    }
+    let current_folder = PathBuf::from(w.get_folder().as_str());
+    let items_with_edits: Vec<(ImageEntry, Option<Edit>)> = {
+        let s = s.lock().unwrap();
+        entries
+            .into_iter()
+            .map(|entry| {
+                let edit = s.edits.get(&entry.path).cloned();
+                (entry, edit)
+            })
+            .collect()
+    };
+    let all_paths: Vec<PathBuf> = items_with_edits
+        .iter()
+        .map(|(e, _)| e.path.clone())
+        .collect();
+    busy.set(true);
+    let weak = w.as_weak();
+    let s = s.clone();
+    let undo = undo.clone();
+    let busy = busy.clone();
+    let guard = SuppressGuard::new(suppressor.clone(), all_paths, WATCH_SUPPRESS_TTL);
+    // The filesystem work runs off the UI thread; its result owns the undo records.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _guard = guard;
+        let mut trashed = Vec::new();
+        let mut vanished = Vec::new();
+        let mut errors = Vec::new();
+        for (entry, edit) in items_with_edits {
+            match file_actions::trash_file(&entry.path) {
+                Ok(items) => trashed.push(TrashUndoEntry {
+                    items,
+                    entry,
+                    edit,
+                    folder: current_folder.clone(),
+                }),
+                Err(err) => {
+                    if !entry.path.exists() {
+                        vanished.push(entry.path);
+                    }
+                    errors.push(err);
+                }
+            }
+        }
+        let _ = tx.send((trashed, vanished, errors));
+    });
+    crate::app::poll_channel_25ms(weak, rx, move |w, (trashed, vanished, errors)| {
+        busy.set(false);
+        let mut removed_paths: Vec<PathBuf> =
+            trashed.iter().map(|item| item.entry.path.clone()).collect();
+        removed_paths.extend(vanished);
+        let trashed_count = trashed.len();
+        if !trashed.is_empty() {
+            undo.borrow_mut().push(UndoAction::Trash(trashed));
+        }
+        if !removed_paths.is_empty() {
+            let mut s = s.lock().unwrap();
+            if remove_paths_from_state(&mut s, &removed_paths) {
+                refresh_filter_options(&w, &mut s);
+                project_with_selection(&w, &mut s, None, prev_index);
+            }
+        }
+        let shortcut = if cfg!(target_os = "macos") {
+            "⌘Z"
+        } else {
+            "Ctrl+Z"
+        };
+        if trashed_count > 0 && errors.is_empty() {
+            let msg = if trashed_count == 1 {
+                format!("Moved to system trash · {shortcut} to undo")
+            } else {
+                format!("Moved {trashed_count} files to system trash · {shortcut} to undo")
+            };
+            notice(&w, Ok(msg));
+        } else if trashed_count > 0 {
+            notice(
+                &w,
+                Ok(format!(
+                    "Moved {trashed_count} files to trash · {} failed ({})",
+                    errors.len(),
+                    errors[0]
+                )),
+            );
+        } else if let Some(first_err) = errors.into_iter().next() {
+            notice(&w, Err(first_err));
+        }
+    });
+}

@@ -1,0 +1,84 @@
+import { Icons } from "../../icons.slint";
+import { Theme } from "../../theme.slint";
+
+export component DeviceCard inherits Rectangle {
+    in property <string> device-name;
+    in property <string> kind;
+    in property <bool> phone;
+    callback activated();
+    height: 76px;
+    vertical-stretch: 0;
+    background: touch.has-hover ? Theme.hover : Theme.surface;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: focus.has-focus ? Theme.accent : touch.has-hover ? Theme.control-border : Theme.border;
+    accessible-role: button;
+    accessible-label: root.device-name + ", " + root.kind;
+    forward-focus: focus;
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 12px;
+        padding-bottom: 12px;
+        spacing: 14px;
+        Rectangle {
+            width: 48px;
+            height: 48px;
+            background: Theme.raised;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.control-border;
+            Image {
+                x: 12px;
+                y: 12px;
+                width: 24px;
+                height: 24px;
+                source: root.phone ? Icons.phone : Icons.camera;
+                colorize: Theme.accent;
+                image-fit: contain;
+            }
+        }
+        VerticalLayout {
+            spacing: 4px;
+            alignment: center;
+            horizontal-stretch: 1;
+            Text {
+                text: root.device-name;
+                color: Theme.foreground;
+                font-size: 14px;
+                font-weight: 600;
+                overflow: elide;
+            }
+            Text {
+                text: root.kind + " · USB";
+                color: Theme.muted;
+                font-size: 12px;
+                overflow: elide;
+            }
+        }
+        Text {
+            text: "Connected";
+            color: Theme.accent;
+            font-size: 12px;
+            font-weight: 500;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            horizontal-stretch: 0;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.activated(); }
+    }
+    focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.activated();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}

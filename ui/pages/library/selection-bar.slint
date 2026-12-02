@@ -1,0 +1,159 @@
+import { Icons } from "../../icons.slint";
+import { Theme } from "../../theme.slint";
+import { ToolButton, Separator } from "../../components/tool-button.slint";
+
+export component SelectionBar inherits Rectangle {
+    in property <int> selected-count;
+    in property <int> visible-count;
+    in property <bool> busy: false;
+    in property <bool> duplicate-mode: false;
+
+    callback select-all();
+    callback clear-selection();
+    callback invert-selection();
+    callback organize();
+    callback trash-selected();
+    callback done();
+
+    private property <bool> compact: root.width < 680px;
+    private property <bool> show-total: root.width >= 760px;
+
+    height: 40px;
+    background: #121c2b;
+
+    HorizontalLayout {
+        y: 6px;
+        height: 28px;
+        padding-left: 20px;
+        padding-right: 20px;
+        spacing: 6px;
+
+        Rectangle {
+            height: 28px;
+            min-width: pill-row.preferred-width + 20px;
+            preferred-width: self.min-width;
+            horizontal-stretch: 0;
+
+            Rectangle {
+                x: 0px;
+                y: 2px;
+                width: parent.width;
+                height: 24px;
+                border-radius: 12px;
+                background: Theme.selected;
+                border-width: 1px;
+                border-color: Theme.selected-border;
+
+                pill-row := HorizontalLayout {
+                    x: 10px;
+                    y: 0px;
+                    width: parent.width - 20px;
+                    height: parent.height;
+                    spacing: 5px;
+                    alignment: center;
+
+                    Rectangle {
+                        width: 6px;
+                        height: 24px;
+                        Rectangle {
+                            x: 0px;
+                            y: 9px;
+                            width: 6px;
+                            height: 6px;
+                            border-radius: 3px;
+                            background: root.selected-count > 0 ? Theme.accent : Theme.muted;
+                        }
+                    }
+
+                    Text {
+                        text: root.selected-count + " selected";
+                        color: root.selected-count > 0 ? #9ac9ff : Theme.secondary;
+                        font-size: 12px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+
+                    if root.show-total: Text {
+                        text: "of " + root.visible-count;
+                        color: Theme.muted;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        ToolButton {
+            text: root.compact ? "All" : "Select all";
+            label: "Select all visible items";
+            chip: true;
+            content-inset: root.compact ? 7px : 9px;
+            enabled: !root.busy && root.visible-count > 0;
+            clicked => { root.select-all(); }
+        }
+
+        ToolButton {
+            text: "Clear";
+            label: "Clear selection";
+            chip: true;
+            content-inset: root.compact ? 7px : 9px;
+            enabled: !root.busy && root.selected-count > 0;
+            clicked => { root.clear-selection(); }
+        }
+
+        ToolButton {
+            text: "Invert";
+            label: "Invert selection";
+            chip: true;
+            content-inset: root.compact ? 7px : 9px;
+            enabled: !root.busy && root.visible-count > 0;
+            clicked => { root.invert-selection(); }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            min-width: 4px;
+        }
+
+        ToolButton {
+            text: root.compact ? "Organize" : "Organize…";
+            label: "Organize selected items";
+            icon: Icons.move;
+            primary: true;
+            chip: true;
+            content-inset: root.compact ? 8px : 10px;
+            enabled: !root.busy && root.selected-count > 0;
+            opacity: !root.busy && root.selected-count > 0 ? 1.0 : 0.55;
+            clicked => { root.organize(); }
+        }
+
+        ToolButton {
+            text: root.compact ? "Trash" : "Move to Trash";
+            label: "Move selected items to Trash";
+            icon: Icons.trash;
+            danger: true;
+            chip: true;
+            content-inset: root.compact ? 8px : 10px;
+            enabled: !root.busy && root.selected-count > 0;
+            clicked => { root.trash-selected(); }
+        }
+
+        if !root.duplicate-mode: Separator { }
+
+        if !root.duplicate-mode: ToolButton {
+            text: "Done";
+            label: "Exit select mode";
+            chip: true;
+            content-inset: root.compact ? 8px : 10px;
+            clicked => { root.done(); }
+        }
+    }
+
+    Rectangle {
+        x: 0px;
+        y: parent.height - 1px;
+        width: parent.width;
+        height: 1px;
+        background: Theme.selected-border;
+    }
+}

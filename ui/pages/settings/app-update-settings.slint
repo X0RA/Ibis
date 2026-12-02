@@ -1,0 +1,55 @@
+import { ToolButton } from "../../components/tool-button.slint";
+import { Theme } from "../../theme.slint";
+export component AppUpdateSettings inherits Rectangle {
+    in property <bool> update-development:true;
+    in property <bool> update-supported:false;
+    in property <bool> update-busy:false;
+    in property <string> update-error;
+    in property <string> update-status;
+    in property <string> update-latest;
+    in property <bool> update-installable:false;
+    in property <bool> update-installed:false;
+    in property <string> update-url;
+    in property <bool> auto-update-check:true;
+    callback check-app-update();
+    callback install-app-update();
+    callback change-auto-update-check(bool);
+    callback open-update-release(string);
+    background:Theme.surface;border-radius:8px;border-width:1px;border-color:Theme.border;
+    height:content.preferred-height + 36px;
+    content := VerticalLayout {
+        x:18px;y:18px;width:parent.width - 36px;height:self.preferred-height;spacing:12px;
+        update-description := Text {
+            text:root.update-development ? "This development build doesn't check for updates." :
+                root.update-status!="" ? root.update-status :
+                root.update-latest!="" ? "ibis " + root.update-latest + " is available." : "Check for a newer version of ibis.";
+            wrap:word-wrap;color:Theme.secondary;font-size:12px;
+        }
+        if root.update-error!="": Text { text:root.update-error;wrap:word-wrap;color:Theme.danger;font-size:12px; }
+        if !root.update-development: HorizontalLayout { alignment:start;
+            auto-check := ToolButton {
+                text:root.auto-update-check ? "Automatic checks On" : "Automatic checks Off";
+                chip:true;active:root.auto-update-check;
+                enabled:!root.update-busy;
+                accessible-checkable:true;accessible-checked:root.auto-update-check;
+                clicked=>{root.change-auto-update-check(!root.auto-update-check);}
+            }
+        }
+        if !root.update-development: HorizontalLayout { spacing:8px;alignment:start;
+            if root.update-installable && !root.update-installed: ToolButton {
+                text:root.update-error!="" ? "Retry install" : "Install " + root.update-latest;primary:true;
+                enabled:root.update-supported && !root.update-busy;
+                clicked=>{root.install-app-update();}
+            }
+            check-update := ToolButton {
+                text:root.update-busy ? "Please wait…" : "Check for updates";chip:true;
+                enabled:!root.update-busy;
+                clicked=>{root.check-app-update();}
+            }
+            if root.update-url!="": ToolButton {
+                text:"Release notes";chip:true;enabled:!root.update-busy;
+                clicked=>{root.open-update-release(root.update-url);}
+            }
+        }
+    }
+}

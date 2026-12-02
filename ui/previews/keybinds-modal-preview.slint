@@ -1,0 +1,113 @@
+import "../assets/fonts/Inter.ttf";
+import { Theme } from "../theme.slint";
+import { ToolButton } from "../components/tool-button.slint";
+import { KeybindsModal } from "../pages/library/keybinds-modal.slint";
+
+export component KeybindsModalPreview inherits Window {
+    width: 1361px;
+    height: 580px;
+    background: Theme.canvas;
+    default-font-family: "Inter";
+
+    private property <bool> mac-open: true;
+    private property <bool> linux-open: true;
+
+    // Left pane: macOS (720×580)
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 720px;
+        height: 580px;
+        background: Theme.background;
+        clip: true;
+
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: 36px;
+            background: Theme.toolbar;
+            Text {
+                x: 14px;
+                height: parent.height;
+                text: "macOS (720×580)";
+                color: Theme.muted;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+            Rectangle {
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.border;
+            }
+        }
+
+        if !root.mac-open: ToolButton {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            text: "Reopen macOS shortcuts";
+            chip: true;
+            clicked => { root.mac-open = true; }
+        }
+
+        if root.mac-open: KeybindsModal {
+            is-macos: true;
+            close => { root.mac-open = false; }
+        }
+    }
+
+    // Pane divider
+    Rectangle {
+        x: 720px;
+        y: 0px;
+        width: 1px;
+        height: parent.height;
+        background: Theme.border;
+    }
+
+    // Right pane: Narrow Linux / Windows (640×480)
+    Rectangle {
+        x: 721px;
+        y: 0px;
+        width: 640px;
+        height: 480px;
+        background: Theme.background;
+        clip: true;
+
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: 36px;
+            background: Theme.toolbar;
+            Text {
+                x: 14px;
+                height: parent.height;
+                text: "Linux / Windows (640×480)";
+                color: Theme.muted;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+            Rectangle {
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.border;
+            }
+        }
+
+        if !root.linux-open: ToolButton {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            text: "Reopen Linux / Windows shortcuts";
+            chip: true;
+            clicked => { root.linux-open = true; }
+        }
+
+        if root.linux-open: KeybindsModal {
+            is-macos: false;
+            close => { root.linux-open = false; }
+        }
+    }
+}

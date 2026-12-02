@@ -1,0 +1,26 @@
+{
+  "vulkan": {
+    "version": "1.4.363.0",
+    "file": "vulkan-runtime-1.4.363.0.zip",
+    "url": "https://sdk.lunarg.com/sdk/download/1.4.363.0/windows/vulkan-runtime-components.zip",
+    "sha256": "a25a927aa8b9f0371048f1861cf88ac3b9bc9b1fb332c42d897c8ab32695769a"
+  },
+  "exiftool": {
+    "version": "13.60",
+    "file": "exiftool.zip",
+    "url": "https://downloads.sourceforge.net/project/exiftool/exiftool-13.60_64.zip",
+    "sha256": "548b1f4e0b713cd2a26824b34080c35db4e2d2edd166468eb38b1d55ada90c2e"
+  },
+  "ffmpeg": {
+    "version": "9.0.2",
+    "file": "ffmpeg.zip",
+    "url": "https://github.com/GyanD/codexffmpeg/releases/download/9.0.2/ffmpeg-9.0.2-essentials_build.zip",
+    "sha256": "60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba"
+  },
+  "vcredist": {
+    "version": "14.52.37029.0",
+    "file": "vc_redist.x64.exe",
+    "url": "https://download.visualstudio.microsoft.com/download/pr/78d061c5-9ef3-42ab-98ed-3309d1095dc4/9C02C9ED120F671B900E6B9471D890E3B2414117A7E53F4AE2E855466FA2B7C9/VC_redist.x64.exe",
+    "sha256": "9c02c9ed120f671b900e6b9471d890e3b2414117a7e53f4ae2e855466fa2b7c9"
+  }
+}

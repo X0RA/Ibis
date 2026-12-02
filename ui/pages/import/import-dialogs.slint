@@ -1,0 +1,357 @@
+import { CheckBox, ProgressIndicator } from "std-widgets.slint";
+import { Choice } from "../../components/choice.slint";
+import { ToolButton } from "../../components/tool-button.slint";
+import { Icons } from "../../icons.slint";
+import { Theme } from "../../theme.slint";
+
+export component ImportDialogs inherits Rectangle {
+    in property <int> selected-count;
+
+    // Import setup modal state
+    in-out property <bool> import-setup-open;
+    in property <string> import-dest;
+    in-out property <int> import-subfolder-mode;
+    in property <string> import-example-path;
+
+    // Active batch import progress state
+    in property <bool> importing;
+    in property <int> import-file-index;
+    in property <int> import-file-total;
+    in property <string> import-current-name;
+    in property <float> import-progress;
+    in property <string> import-details;
+
+    // Filename conflict prompt state
+    in property <bool> conflict-open;
+    in property <string> conflict-file-name;
+    in property <string> conflict-target-path;
+    in property <string> conflict-renamed-name;
+    in property <string> conflict-sizes;
+    in property <int> conflict-remaining;
+    in-out property <bool> conflict-remember;
+
+    // Post-import completion modal state
+    in property <bool> summary-open;
+    in property <bool> summary-cancelled;
+    in property <string> summary-destination;
+    in property <int> summary-copied;
+    in property <int> summary-renamed;
+    in property <int> summary-skipped;
+    in property <int> summary-failed;
+    in property <string> summary-error;
+
+    callback choose-import-dest();
+    callback subfolder-mode-changed(int);
+    callback start-import();
+    callback cancel-import();
+    callback resolve-conflict(bool, bool); // (rename: bool, apply-to-all: bool)
+    callback summary-back();
+    callback summary-open-folder();
+
+    private property <bool> modal-open: root.import-setup-open || root.importing || root.conflict-open || root.summary-open;
+
+    // Modal backdrop
+    if root.modal-open: Rectangle {
+        z: 20;
+        width: root.width;
+        height: root.height;
+        background: #000000aa;
+        TouchArea { }
+    }
+
+    // 1) Import Setup Modal (choose destination + subfolder organization)
+    if root.import-setup-open: Rectangle {
+        z: 21;
+        width: min(520px, root.width - 40px);
+        height: setup-body.preferred-height;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        background: Theme.surface;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Theme.control-border;
+
+        setup-body := VerticalLayout {
+            padding: 20px;
+            spacing: 16px;
+            Text {
+                text: "Import " + root.selected-count + (root.selected-count == 1 ? " file" : " files");
+                color: Theme.foreground;
+                font-size: 16px;
+                font-weight: 600;
+            }
+            VerticalLayout {
+                spacing: 6px;
+                Text { text: "DESTINATION FOLDER"; color: Theme.muted; font-size: 11px; font-weight: 600; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle {
+                        min-width: 0px;
+                        horizontal-stretch: 1;
+                        height: 30px;
+                        background: Theme.raised;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: Theme.control-border;
+                        Text {
+                            x: 10px;
+                            width: parent.width - 20px;
+                            height: parent.height;
+                            text: root.import-dest == "" ? "No folder chosen" : root.import-dest;
+                            color: root.import-dest == "" ? Theme.muted : Theme.foreground;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                    ToolButton {
+                        text: "Choose…";
+                        icon: Icons.folder;
+                        chip: true;
+                        height: 30px;
+                        clicked => { root.choose-import-dest(); }
+                    }
+                }
+            }
+            VerticalLayout {
+                spacing: 6px;
+                Text { text: "SUBFOLDER ORGANIZATION"; color: Theme.muted; font-size: 11px; font-weight: 600; }
+                Choice {
+                    label: "Subfolder organization";
+                    model: [
+                        "None (save directly in folder)",
+                        "By year (YYYY)",
+                        "By year / month (YYYY/MM)",
+                        "By year-month (YYYY-MM)",
+                        "By date (YYYY-MM-DD)",
+                        "By year / month / day (YYYY/MM/DD)"
+                    ];
+                    current-index <=> root.import-subfolder-mode;
+                    selected(idx) => { root.subfolder-mode-changed(idx); }
+                }
+                Text {
+                    text: "Example: " + root.import-example-path;
+                    color: Theme.muted;
+                    font-size: 11px;
+                    overflow: elide;
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                Rectangle { horizontal-stretch: 1; }
+                ToolButton {
+                    text: "Cancel";
+                    chip: true;
+                    clicked => { root.import-setup-open = false; }
+                }
+                ToolButton {
+                    text: "Start import";
+                    icon: Icons.import-device;
+                    primary: true;
+                    chip: true;
+                    enabled: root.import-dest != "";
+                    clicked => { root.start-import(); }
+                }
+            }
+        }
+    }
+
+    // 2) Active Import Progress Modal
+    if root.importing && !root.conflict-open: Rectangle {
+        z: 21;
+        width: min(460px, root.width - 40px);
+        height: prog-body.preferred-height;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        background: Theme.surface;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Theme.control-border;
+
+        prog-body := VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+            Text {
+                text: "Importing " + root.import-file-index + " of " + root.import-file-total;
+                color: Theme.foreground;
+                font-size: 16px;
+                font-weight: 600;
+            }
+            Text {
+                text: root.import-current-name;
+                color: Theme.secondary;
+                font-size: 12px;
+                overflow: elide;
+            }
+            ProgressIndicator {
+                height: 6px;
+                progress: root.import-progress;
+            }
+            if root.import-details != "": Text {
+                text: root.import-details;
+                color: Theme.muted;
+                font-size: 11px;
+            }
+            HorizontalLayout {
+                Rectangle { horizontal-stretch: 1; }
+                ToolButton {
+                    text: "Cancel import";
+                    chip: true;
+                    danger: true;
+                    clicked => { root.cancel-import(); }
+                }
+            }
+        }
+    }
+
+    // 3) Filename Conflict Modal (Rename or Skip, with Apply to all)
+    if root.conflict-open: Rectangle {
+        z: 22;
+        width: min(500px, root.width - 40px);
+        height: conflict-body.preferred-height;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        background: Theme.surface;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Theme.control-border;
+
+        conflict-body := VerticalLayout {
+            padding: 20px;
+            spacing: 14px;
+            Text {
+                text: "File already exists";
+                color: Theme.foreground;
+                font-size: 16px;
+                font-weight: 600;
+            }
+            Text {
+                text: "\"" + root.conflict-file-name + "\" already exists in the destination folder.";
+                color: Theme.secondary;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+            Rectangle {
+                background: Theme.raised;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.border;
+                height: conflict-meta.preferred-height;
+                conflict-meta := VerticalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    padding-top: 10px;
+                    padding-bottom: 10px;
+                    spacing: 4px;
+                    Text { text: root.conflict-target-path; color: Theme.muted; font-size: 11px; overflow: elide; }
+                    if root.conflict-sizes != "": Text { text: root.conflict-sizes; color: Theme.secondary; font-size: 11px; wrap: word-wrap; }
+                    Text { text: "Rename saves as: " + root.conflict-renamed-name; color: Theme.accent; font-size: 11px; overflow: elide; }
+                }
+            }
+            if root.conflict-remaining > 0: CheckBox {
+                text: "Do this for all remaining conflicts";
+                checked <=> root.conflict-remember;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                ToolButton {
+                    text: "Cancel import";
+                    chip: true;
+                    danger: true;
+                    clicked => { root.cancel-import(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                ToolButton {
+                    text: "Skip";
+                    chip: true;
+                    clicked => { root.resolve-conflict(false, root.conflict-remember); }
+                }
+                ToolButton {
+                    text: "Rename";
+                    primary: true;
+                    chip: true;
+                    clicked => { root.resolve-conflict(true, root.conflict-remember); }
+                }
+            }
+        }
+    }
+
+    // 4) Post-Import Summary Modal (Back to import OR Open imported folder)
+    if root.summary-open: Rectangle {
+        z: 21;
+        width: min(480px, root.width - 40px);
+        height: summary-body.preferred-height;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        background: Theme.surface;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Theme.control-border;
+
+        summary-body := VerticalLayout {
+            padding: 20px;
+            spacing: 14px;
+            Text {
+                text: root.summary-cancelled ? "Import cancelled" : "Import complete";
+                color: Theme.foreground;
+                font-size: 16px;
+                font-weight: 600;
+            }
+            Rectangle {
+                background: Theme.raised;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.border;
+                height: summary-meta.preferred-height;
+                summary-meta := VerticalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    padding-top: 10px;
+                    padding-bottom: 10px;
+                    spacing: 4px;
+                    Text {
+                        text: root.summary-copied + (root.summary-copied == 1 ? " file imported" : " files imported")
+                            + (root.summary-renamed > 0 ? " (" + root.summary-renamed + " renamed)" : "");
+                        color: Theme.foreground;
+                        font-size: 13px;
+                        font-weight: 500;
+                    }
+                    if root.summary-skipped > 0: Text {
+                        text: root.summary-skipped + " skipped";
+                        color: Theme.secondary;
+                        font-size: 12px;
+                    }
+                    if root.summary-failed > 0: Text {
+                        text: root.summary-failed + " failed" + (root.summary-error != "" ? " — " + root.summary-error : "");
+                        color: Theme.danger;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: root.summary-destination;
+                        color: Theme.muted;
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                Rectangle { horizontal-stretch: 1; }
+                ToolButton {
+                    text: "Back to import";
+                    chip: true;
+                    clicked => { root.summary-back(); }
+                }
+                ToolButton {
+                    text: "Open folder";
+                    icon: Icons.folder;
+                    primary: true;
+                    chip: true;
+                    enabled: root.summary-destination != "";
+                    clicked => { root.summary-open-folder(); }
+                }
+            }
+        }
+    }
+}

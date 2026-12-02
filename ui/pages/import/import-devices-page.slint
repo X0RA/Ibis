@@ -1,0 +1,206 @@
+import { ScrollView } from "std-widgets.slint";
+import { Icons } from "../../icons.slint";
+import { Theme } from "../../theme.slint";
+import { ToolButton, Separator } from "../../components/tool-button.slint";
+import { DeviceCard } from "device-card.slint";
+import { DeviceInfo } from "import-types.slint";
+
+export component ImportDevicesPage inherits Rectangle {
+    in property <bool> is-macos: false;
+    in property <bool> import-supported: true;
+    in property <bool> has-library: false;
+    in property <[DeviceInfo]> devices;
+    in property <bool> scanning;
+    in property <string> scan-error;
+    callback go-home();
+    callback resume-library();
+    callback open-settings();
+    callback refresh-requested();
+    callback device-selected(string, string);
+
+    background: Theme.background;
+    forward-focus: keys;
+    public function focus-content() { keys.focus(); }
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.go-home();
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            spacing: 0px;
+            Rectangle {
+                height: 34px;
+                background: Theme.toolbar;
+                HorizontalLayout {
+                    y: 5px;
+                    height: 24px;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 4px;
+                    ToolButton {
+                        text: "Home";
+                        icon: Icons.back;
+                        height: 24px;
+                        clicked => { root.go-home(); }
+                    }
+                    if root.has-library: Separator { }
+                    if root.has-library: ToolButton {
+                        text: "Library";
+                        icon: Icons.folder;
+                        height: 24px;
+                        clicked => { root.resume-library(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    ToolButton {
+                        text: "Settings";
+                        icon: Icons.settings;
+                        height: 24px;
+                        clicked => { root.open-settings(); }
+                    }
+                }
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border; }
+            }
+
+            scroll := ScrollView {
+                vertical-stretch: 1;
+                horizontal-scrollbar-policy: always-off;
+                content-width: self.visible-width;
+                content-height: body.height + 64px;
+
+                body := VerticalLayout {
+                    x: (scroll.visible-width - self.width) / 2;
+                    y: 32px;
+                    width: min(720px, scroll.visible-width - 40px);
+                    height: self.preferred-height;
+                    spacing: 20px;
+                    alignment: start;
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text {
+                            text: "Import from device";
+                            color: Theme.foreground;
+                            font-size: 20px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                        if root.import-supported: Text {
+                            text: "(" + root.devices.length + ")";
+                            color: Theme.muted;
+                            font-size: 14px;
+                            vertical-alignment: center;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        if root.import-supported: ToolButton {
+                            text: root.scanning ? "Scanning…" : "Refresh";
+                            icon: Icons.refresh;
+                            chip: true;
+                            enabled: !root.scanning;
+                            clicked => { root.refresh-requested(); }
+                        }
+                    }
+
+                    if !root.import-supported: Rectangle {
+                        background: Theme.surface;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        height: unsupported-body.preferred-height;
+                        unsupported-body := VerticalLayout {
+                            padding: 18px;
+                            spacing: 6px;
+                            Text {
+                                text: "Device import is not yet implemented on this operating system";
+                                color: Theme.foreground;
+                                font-size: 14px;
+                                font-weight: 600;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: "Camera and iPhone import currently uses Linux USB/GVfs backends. You can still browse and cull any mounted folder via View folder.";
+                                color: Theme.secondary;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    if root.import-supported: VerticalLayout {
+                        spacing: 10px;
+                        for device in root.devices: DeviceCard {
+                            device-name: device.name;
+                            kind: device.kind;
+                            phone: device.phone;
+                            activated => { root.device-selected(device.locator, device.name); }
+                        }
+                        if root.devices.length == 0: Rectangle {
+                            min-height: 140px;
+                            background: Theme.surface;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            VerticalLayout {
+                                padding: 24px;
+                                spacing: 8px;
+                                alignment: center;
+                                Text {
+                                    text: root.scanning ? "Scanning for USB devices…" : "No devices connected";
+                                    color: Theme.foreground;
+                                    font-size: 15px;
+                                    font-weight: 500;
+                                    horizontal-alignment: center;
+                                }
+                                Text {
+                                    text: "Connect a camera, iPhone, or USB drive via USB and turn it on.";
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                        Rectangle {
+                            background: Theme.surface;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            height: help-body.preferred-height;
+                            help-body := VerticalLayout {
+                                padding-left: 16px;
+                                padding-right: 16px;
+                                padding-top: 14px;
+                                padding-bottom: 14px;
+                                spacing: 4px;
+                                Text {
+                                    text: "Connection help";
+                                    color: Theme.foreground;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                }
+                                Text {
+                                    text: root.is-macos
+                                        ? "Use USB transfer / PTP mode on cameras, and grant Removable Volumes access for SD cards or USB drives. Unlock iPhones and tap Trust This Computer."
+                                        : "Use USB transfer / PTP mode on cameras. Unlock iPhones and tap Trust This Computer. Linux requires GVfs with gvfs-gphoto2 (cameras) or gvfs-afc (iPhones).";
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+
+                    if root.scan-error != "": Text {
+                        text: root.scan-error;
+                        color: Theme.danger;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+}

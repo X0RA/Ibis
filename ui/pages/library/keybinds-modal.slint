@@ -1,0 +1,340 @@
+import { ScrollView } from "std-widgets.slint";
+import { KeyHint } from "../../components/key-hint.slint";
+import { ToolButton } from "../../components/tool-button.slint";
+import { Theme } from "../../theme.slint";
+
+component ShortcutRow inherits Rectangle {
+    in property <string> description;
+    in property <[string]> keys;
+    in property <[string]> alt-keys: [];
+    in property <[string]> third-keys: [];
+    in property <string> alt-sep: "/";
+    in property <bool> show-divider: true;
+
+    height: 32px;
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 12px;
+        alignment: stretch;
+
+        Text {
+            text: root.description;
+            color: Theme.foreground;
+            font-size: 12px;
+            vertical-alignment: center;
+            min-width: 0px;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+
+        HorizontalLayout {
+            spacing: 5px;
+            alignment: end;
+            horizontal-stretch: 0;
+
+            KeyHint {
+                keys: root.keys;
+                height: 32px;
+            }
+            if root.alt-keys.length > 0: Text {
+                text: root.alt-sep;
+                color: Theme.muted;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+            if root.alt-keys.length > 0: KeyHint {
+                keys: root.alt-keys;
+                height: 32px;
+            }
+            if root.third-keys.length > 0: Text {
+                text: "/";
+                color: Theme.muted;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+            if root.third-keys.length > 0: KeyHint {
+                keys: root.third-keys;
+                height: 32px;
+            }
+        }
+    }
+
+    if root.show-divider: Rectangle {
+        x: 14px;
+        y: parent.height - 1px;
+        width: parent.width - 28px;
+        height: 1px;
+        background: Theme.border;
+    }
+}
+
+component ShortcutNote inherits Rectangle {
+    in property <string> text;
+    height: note.preferred-height + 16px;
+
+    note := Text {
+        x: 14px;
+        y: 8px;
+        width: parent.width - 28px;
+        height: self.preferred-height;
+        text: root.text;
+        color: Theme.muted;
+        font-size: 11px;
+        wrap: word-wrap;
+    }
+}
+
+component ShortcutSection inherits VerticalLayout {
+    in property <string> title;
+    spacing: 8px;
+
+    Text {
+        text: root.title;
+        color: Theme.muted;
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.66px;
+    }
+
+    Rectangle {
+        background: Theme.raised;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Theme.border;
+        height: content.preferred-height;
+
+        content := VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: self.preferred-height;
+            padding-top: 2px;
+            padding-bottom: 2px;
+            spacing: 0px;
+            @children
+        }
+    }
+}
+
+export component KeybindsModal inherits Rectangle {
+    in property <bool> is-macos: false;
+    callback close();
+
+    private property <string> mod-key: root.is-macos ? "⌘" : "Ctrl";
+
+    width: 100%;
+    height: 100%;
+    forward-focus: modal-focus;
+
+    public function focus-content() {
+        modal-focus.focus();
+    }
+
+    modal-focus := FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.close();
+                return accept;
+            }
+            return reject;
+        }
+
+        // Dimmed backdrop
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: #00000088;
+            TouchArea {
+                clicked => { root.close(); }
+            }
+        }
+
+        // Centered modal card
+        card := Rectangle {
+            width: min(640px, root.width - 36px);
+            height: min(560px, root.height - 40px);
+            x: (root.width - self.width) / 2;
+            y: (root.height - self.height) / 2;
+            background: Theme.surface;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.control-border;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000080;
+            drop-shadow-offset-y: 8px;
+
+            // Block backdrop click bleed-through
+            TouchArea { }
+
+            Rectangle {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: parent.height - 2px;
+                border-radius: 9px;
+                clip: true;
+
+                VerticalLayout {
+                    spacing: 0px;
+
+                    // Header row
+                    Rectangle {
+                        height: header-row.preferred-height;
+                        background: Theme.surface;
+
+                        header-row := HorizontalLayout {
+                            padding-left: 20px;
+                            padding-right: 16px;
+                            padding-top: 14px;
+                            padding-bottom: 14px;
+                            spacing: 12px;
+                            alignment: stretch;
+
+                            VerticalLayout {
+                                min-width: 0px;
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                alignment: center;
+
+                                Text {
+                                    min-width: 0px;
+                                    text: "Keyboard shortcuts";
+                                    color: Theme.foreground;
+                                    font-size: 16px;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    min-width: 0px;
+                                    text: "Where each shortcut applies";
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                }
+                            }
+
+                            VerticalLayout {
+                                horizontal-stretch: 0;
+                                alignment: center;
+
+                                ToolButton {
+                                    text: "Close";
+                                    keys: ["Esc"];
+                                    chip: true;
+                                    clicked => { root.close(); }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 1px;
+                        background: Theme.border;
+                    }
+
+                    // Scrollable body
+                    Rectangle {
+                        vertical-stretch: 1;
+                        min-height: 0px;
+                        clip: true;
+
+                        scroll := ScrollView {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                            horizontal-scrollbar-policy: always-off;
+                            content-width: self.visible-width;
+                            content-height: body.height + 32px;
+
+                            body := VerticalLayout {
+                                x: 16px;
+                                y: 16px;
+                                width: max(0px, scroll.visible-width - 34px);
+                                height: self.preferred-height;
+                                spacing: 18px;
+                                alignment: start;
+
+                                ShortcutSection {
+                                    title: "GALLERY";
+
+                                    ShortcutRow { description: "Open folder"; keys: [root.mod-key, "O"]; }
+                                    ShortcutRow { description: "Select all (enters Select Mode)"; keys: [root.mod-key, "A"]; }
+                                    ShortcutRow { description: "Select / range select"; keys: ["Shift", "Click"]; }
+                                    ShortcutRow { description: "Navigate items"; keys: ["↑ ↓ ← →"]; }
+                                    ShortcutRow { description: "Jump to first / last"; keys: ["Home"]; alt-keys: ["End"]; }
+                                    ShortcutRow { description: "Page up / down"; keys: ["PgUp"]; alt-keys: ["PgDn"]; }
+                                    ShortcutRow { description: "Open selected item"; keys: ["Enter"]; }
+                                    ShortcutRow { description: "Move to Trash"; keys: ["Delete"]; }
+                                    ShortcutRow { description: "Undo trash / move / copy"; keys: [root.mod-key, "Z"]; }
+                                    ShortcutRow { description: "Show keyboard shortcuts"; keys: ["?"]; show-divider: false; }
+                                }
+
+                                ShortcutSection {
+                                    title: "SELECT & DUPLICATE MODE";
+
+                                    ShortcutRow { description: "Toggle item selection"; keys: ["Click"]; }
+                                    ShortcutRow { description: "Range select from anchor"; keys: ["Shift", "Click"]; }
+                                    ShortcutRow { description: "Preview item without exiting"; keys: ["Double-click"]; }
+                                    ShortcutRow { description: "Select all visible items"; keys: [root.mod-key, "A"]; }
+                                    ShortcutRow { description: "Trash selected items"; keys: ["Delete"]; }
+                                    ShortcutRow { description: "Exit Select Mode (or clear in Duplicates)"; keys: ["Esc"]; show-divider: false; }
+                                }
+
+                                ShortcutSection {
+                                    title: "CONTEXT MENU (RIGHT-CLICK)";
+
+                                    ShortcutRow { description: "Open menu on item"; keys: ["Right-click"]; }
+                                    ShortcutRow { description: "Move highlight / Run action"; keys: ["↑ / ↓"]; alt-keys: ["Enter"]; }
+                                    ShortcutRow { description: "Quick star rating (0 clears)"; keys: ["0–5"]; }
+                                    ShortcutRow { description: "Close menu"; keys: ["Esc"]; show-divider: false; }
+                                }
+
+                                ShortcutSection {
+                                    title: "PHOTO VIEWER";
+
+                                    ShortcutRow { description: "Previous / Next item"; keys: ["← / →"]; alt-keys: ["Space"]; third-keys: ["Shift", "Space"]; }
+                                    ShortcutRow { description: "First / Last item"; keys: ["Home"]; alt-keys: ["End"]; }
+                                    ShortcutRow { description: "Pan when zoomed"; keys: ["Shift", "← / →"]; alt-keys: ["↑ / ↓"]; alt-sep: "&"; }
+                                    ShortcutRow { description: "Zoom in / out"; keys: ["+"]; alt-keys: ["-"]; }
+                                    ShortcutRow { description: "Fit to window / 100% zoom"; keys: ["0"]; alt-keys: ["1"]; }
+                                    ShortcutRow { description: "Toggle Fullscreen"; keys: ["F"]; alt-keys: ["F11"]; }
+                                    ShortcutRow { description: "Toggle Info inspector"; keys: ["I"]; }
+                                    ShortcutRow { description: "Rotate 90°"; keys: ["R"]; }
+                                    ShortcutRow { description: "Switch RAW / JPEG pair"; keys: ["B"]; }
+                                    ShortcutRow { description: "Toggle Slideshow"; keys: ["S"]; }
+                                    ShortcutRow { description: "Toggle Reject"; keys: ["X"]; }
+                                    ShortcutRow { description: "Copy image / Copy file path"; keys: [root.mod-key, "C"]; alt-keys: [root.mod-key, "Shift", "C"]; }
+                                    ShortcutRow { description: "Move to Trash / Undo"; keys: ["Delete"]; alt-keys: [root.mod-key, "Z"]; }
+                                    ShortcutRow { description: "Close viewer (or exit fullscreen)"; keys: ["Esc"]; alt-keys: ["Backspace"]; show-divider: false; }
+                                }
+
+                                ShortcutSection {
+                                    title: "VIDEO VIEWER";
+
+                                    ShortcutRow { description: "Play / Pause"; keys: ["Space"]; alt-keys: ["K"]; }
+                                    ShortcutRow { description: "Seek ±10s / ±5s"; keys: ["J / L"]; alt-keys: ["Shift", "← / →"]; }
+                                    ShortcutRow { description: "Volume ±5% / Mute"; keys: ["↑ / ↓"]; alt-keys: ["M"]; }
+                                    ShortcutRow { description: "Frame step (while paused)"; keys: [","]; alt-keys: ["."]; }
+                                    ShortcutNote { text: "Also supports shared viewer keys: ← / →, F, I, R, X, Delete, and Esc."; }
+                                }
+
+                                ShortcutSection {
+                                    title: "HOME & IMPORT";
+
+                                    ShortcutRow { description: "Home — Open folder / Import from device"; keys: ["O"]; alt-keys: ["I"]; }
+                                    ShortcutRow { description: "Import — Range select"; keys: ["Shift", "Click"]; }
+                                    ShortcutRow { description: "Settings / Import — Close or go back"; keys: ["Esc"]; show-divider: false; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

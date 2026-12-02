@@ -1,0 +1,699 @@
+import { ScrollView } from "std-widgets.slint";
+import { Choice } from "../../components/choice.slint";
+import { DateField } from "../../components/date-field.slint";
+import { Field } from "../../components/field.slint";
+import { ToolButton, Separator } from "../../components/tool-button.slint";
+import { Icons } from "../../icons.slint";
+import { Theme } from "../../theme.slint";
+import { FilterChip } from "../../media-types.slint";
+
+component MediaTogglePill inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> active;
+    callback clicked();
+    height: 26px;
+    min-width: content.preferred-width + 20px;
+    preferred-width: self.min-width;
+    horizontal-stretch: 0;
+    border-radius: 13px;
+    border-width: 1px;
+    border-color: root.active ? Theme.accent : touch.has-hover ? Theme.muted : Theme.control-border;
+    background: root.active ? Theme.selected : touch.has-hover ? Theme.hover : Theme.background;
+    private property <color> ink: root.active ? #8cc2ff : touch.has-hover ? Theme.foreground : Theme.secondary;
+    accessible-role: checkbox;
+    accessible-label: root.text;
+    accessible-checked: root.active;
+    content := HorizontalLayout {
+        x: 10px;
+        y: 0px;
+        width: parent.width - 20px;
+        height: parent.height;
+        spacing: 5px;
+        alignment: center;
+        Rectangle {
+            width: 14px;
+            Image {
+                y: (parent.height - 14px) / 2;
+                width: 14px;
+                height: 14px;
+                source: root.icon;
+                colorize: root.ink;
+                image-fit: contain;
+            }
+        }
+        Text {
+            text: root.text;
+            color: root.ink;
+            font-size: 12px;
+            font-weight: root.active ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component ActiveChipPill inherits Rectangle {
+    in property <string> label;
+    callback remove();
+    height: 22px;
+    min-width: row.preferred-width + 14px;
+    preferred-width: self.min-width;
+    horizontal-stretch: 0;
+    border-radius: 11px;
+    border-width: 1px;
+    border-color: Theme.selected-border;
+    background: touch.has-hover ? #1d3150 : Theme.selected;
+    row := HorizontalLayout {
+        x: 8px;
+        y: 0px;
+        width: parent.width - 14px;
+        height: parent.height;
+        spacing: 5px;
+        alignment: center;
+        Text {
+            text: root.label;
+            color: #9ac9ff;
+            font-size: 11px;
+            font-weight: 500;
+            vertical-alignment: center;
+        }
+        Text {
+            text: "×";
+            color: touch.has-hover ? Theme.foreground : #8cc2ff;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.remove(); }
+    }
+}
+
+component DrawerDivider inherits Rectangle {
+    width: 1px;
+    horizontal-stretch: 0;
+    Rectangle {
+        x: 0px;
+        y: 4px;
+        width: 1px;
+        height: max(0px, parent.height - 6px);
+        background: Theme.border;
+    }
+}
+
+component RatingCullingGroup inherits VerticalLayout {
+    in-out property <int> rating-filter;
+    in-out property <int> rating-mode;
+    in-out property <int> rejected-filter;
+    callback apply-filter();
+    private property <string> rating-mode-label:
+        root.rating-mode == 2 ? "Unrated"
+        : root.rating-filter == 0 ? "Any ★"
+        : (root.rating-mode == 1 ? "= " : "≥ ") + root.rating-filter + "★";
+    horizontal-stretch: 0;
+    spacing: 5px;
+    Text { text: "RATING & CULLING"; color: Theme.muted; font-size: 10px; font-weight: 600; letter-spacing: 0.6px; }
+    HorizontalLayout {
+        height: 28px;
+        spacing: 6px;
+        alignment: start;
+        Rectangle {
+            height: 28px;
+            min-width: stars-row.preferred-width + 10px;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: root.rating-filter > 0 && root.rating-mode != 2 ? Theme.selected-border : Theme.control-border;
+            background: Theme.raised;
+            stars-row := HorizontalLayout {
+                x: 5px;
+                height: 28px;
+                spacing: 2px;
+                for star in [1, 2, 3, 4, 5]: Rectangle {
+                    width: 22px;
+                    height: 28px;
+                    Text {
+                        text: "★";
+                        font-size: 14px;
+                        color: (root.rating-mode != 2 && star <= root.rating-filter) ? #f2b84b : star-touch.has-hover ? Theme.foreground : Theme.muted;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    star-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            if root.rating-mode == 2 { root.rating-mode = 0; }
+                            root.rating-filter = root.rating-filter == star ? 0 : star;
+                            root.apply-filter();
+                        }
+                    }
+                }
+            }
+        }
+        ToolButton {
+            text: root.rating-mode-label;
+            label: "Rating comparison mode";
+            chip: true;
+            active: root.rating-mode == 2 || root.rating-filter > 0;
+            content-inset: 8px;
+            clicked => {
+                root.rating-mode = mod(root.rating-mode + 1, 3);
+                if root.rating-mode != 2 && root.rating-filter == 0 {
+                    root.rating-filter = 1;
+                }
+                root.apply-filter();
+            }
+        }
+        Choice {
+            label: "Culling filter";
+            model: ["All items", "Hide rejected", "Rejected only"];
+            current-index <=> root.rejected-filter;
+            active: root.rejected-filter != 0;
+            selected(_) => { root.apply-filter(); }
+        }
+    }
+}
+
+component DimensionsGroup inherits VerticalLayout {
+    in-out property <string> dim-width;
+    in-out property <int> dim-width-op;
+    in-out property <string> dim-height;
+    in-out property <int> dim-height-op;
+    callback apply-filter();
+    callback schedule-filter();
+    horizontal-stretch: 0;
+    spacing: 5px;
+    Text { text: "DIMENSIONS"; color: Theme.muted; font-size: 10px; font-weight: 600; letter-spacing: 0.6px; }
+    HorizontalLayout {
+        height: 28px;
+        spacing: 4px;
+        alignment: start;
+        Choice {
+            label: "Width comparison";
+            model: ["=", "≤", "≥"];
+            popup-min-width: 72px;
+            current-index <=> root.dim-width-op;
+            active: root.dim-width != "";
+            selected(_) => { root.apply-filter(); }
+        }
+        Field {
+            width: 72px;
+            placeholder: "Width";
+            label: "Width in pixels";
+            text <=> root.dim-width;
+            edited(_) => { root.schedule-filter(); }
+            accepted => { root.apply-filter(); }
+        }
+        Text { text: "×"; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+        Choice {
+            label: "Height comparison";
+            model: ["=", "≤", "≥"];
+            popup-min-width: 72px;
+            current-index <=> root.dim-height-op;
+            active: root.dim-height != "";
+            selected(_) => { root.apply-filter(); }
+        }
+        Field {
+            width: 72px;
+            placeholder: "Height";
+            label: "Height in pixels";
+            text <=> root.dim-height;
+            edited(_) => { root.schedule-filter(); }
+            accepted => { root.apply-filter(); }
+        }
+        Text { text: "px"; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
+    }
+}
+
+component DateTakenGroup inherits VerticalLayout {
+    in-out property <int> date-preset;
+    in-out property <string> date-from;
+    in-out property <string> date-to;
+    callback apply-filter();
+    callback apply-date-preset(int);
+    horizontal-stretch: 1;
+    spacing: 5px;
+    Text { text: "DATE TAKEN"; color: Theme.muted; font-size: 10px; font-weight: 600; letter-spacing: 0.6px; }
+    HorizontalLayout {
+        height: 28px;
+        spacing: 5px;
+        ToolButton { text: "7d"; chip: true; content-inset: 8px; active: root.date-preset == 1; clicked => { root.apply-date-preset(root.date-preset == 1 ? 0 : 1); } }
+        ToolButton { text: "30d"; chip: true; content-inset: 8px; active: root.date-preset == 2; clicked => { root.apply-date-preset(root.date-preset == 2 ? 0 : 2); } }
+        ToolButton { text: "Year"; chip: true; content-inset: 8px; active: root.date-preset == 3; clicked => { root.apply-date-preset(root.date-preset == 3 ? 0 : 3); } }
+        DateField {
+            horizontal-stretch: 1;
+            placeholder: "Start";
+            text <=> root.date-from;
+            edited(_) => { root.date-preset = 0; root.apply-filter(); }
+        }
+        Text { text: "→"; color: Theme.muted; vertical-alignment: center; }
+        DateField {
+            horizontal-stretch: 1;
+            placeholder: "End";
+            align-right: true;
+            text <=> root.date-to;
+            edited(_) => { root.date-preset = 0; root.apply-filter(); }
+        }
+    }
+}
+
+component GearFormatGroup inherits VerticalLayout {
+    in property <[string]> camera-options;
+    in-out property <int> camera-index;
+    in property <[string]> lens-options;
+    in-out property <int> lens-index;
+    in property <[string]> format-options;
+    in-out property <int> format-index;
+    callback apply-filter();
+    horizontal-stretch: 1;
+    spacing: 5px;
+    Text { text: "GEAR & FORMAT"; color: Theme.muted; font-size: 10px; font-weight: 600; letter-spacing: 0.6px; }
+    HorizontalLayout {
+        height: 28px;
+        spacing: 6px;
+        Choice {
+            label: "Camera filter";
+            model: root.camera-options;
+            current-index <=> root.camera-index;
+            active: root.camera-index > 0;
+            flexible: true;
+            selected(_) => { root.apply-filter(); }
+        }
+        Choice {
+            label: "Lens filter";
+            model: root.lens-options;
+            current-index <=> root.lens-index;
+            active: root.lens-index > 0;
+            flexible: true;
+            selected(_) => { root.apply-filter(); }
+        }
+        Choice {
+            label: "Format filter";
+            model: root.format-options;
+            current-index <=> root.format-index;
+            active: root.format-index > 0;
+            flexible: true;
+            selected(_) => { root.apply-filter(); }
+        }
+    }
+}
+
+component FileSizeTraitsGroup inherits VerticalLayout {
+    in-out property <string> size-min;
+    in-out property <string> size-max;
+    in-out property <int> orientation-filter;
+    in-out property <bool> gps-only;
+    callback apply-filter();
+    callback schedule-filter();
+    horizontal-stretch: 0;
+    spacing: 5px;
+    Text { text: "FILE SIZE & TRAITS"; color: Theme.muted; font-size: 10px; font-weight: 600; letter-spacing: 0.6px; }
+    HorizontalLayout {
+        height: 28px;
+        spacing: 5px;
+        alignment: start;
+        Field {
+            width: 76px;
+            placeholder: "Min MB";
+            label: "Minimum file size";
+            text <=> root.size-min;
+            edited(_) => { root.schedule-filter(); }
+            accepted => { root.apply-filter(); }
+        }
+        Text { text: "–"; color: Theme.muted; vertical-alignment: center; }
+        Field {
+            width: 76px;
+            placeholder: "Max MB";
+            label: "Maximum file size";
+            text <=> root.size-max;
+            edited(_) => { root.schedule-filter(); }
+            accepted => { root.apply-filter(); }
+        }
+        ToolButton {
+            text: "Land";
+            label: "Landscape orientation";
+            icon: Icons.landscape;
+            chip: true;
+            content-inset: 8px;
+            active: root.orientation-filter == 1;
+            clicked => { root.orientation-filter = root.orientation-filter == 1 ? 0 : 1; root.apply-filter(); }
+        }
+        ToolButton {
+            text: "Port";
+            label: "Portrait orientation";
+            icon: Icons.portrait;
+            chip: true;
+            content-inset: 8px;
+            active: root.orientation-filter == 2;
+            clicked => { root.orientation-filter = root.orientation-filter == 2 ? 0 : 2; root.apply-filter(); }
+        }
+        ToolButton {
+            text: "GPS";
+            label: "Has GPS location";
+            icon: Icons.gps;
+            chip: true;
+            content-inset: 8px;
+            active: root.gps-only;
+            clicked => { root.gps-only = !root.gps-only; root.apply-filter(); }
+        }
+    }
+}
+
+export component LibraryQuickFilterBar inherits Rectangle {
+    in-out property <bool> filter-photos;
+    in-out property <bool> filter-videos;
+    in-out property <bool> filter-raw;
+    in-out property <string> search-filter;
+    in property <bool> busy;
+    in property <bool> watch-paused;
+    in property <bool> filter-pending;
+    in property <string> filter-error;
+    callback apply-filter();
+    callback schedule-filter();
+
+    private property <bool> dot-orange: root.busy || root.filter-pending || root.filter-error != "" || root.watch-paused;
+
+    height: 42px;
+    background: Theme.surface;
+    HorizontalLayout {
+        y: 7px;
+        height: 28px;
+        padding-left: 20px;
+        padding-right: 20px;
+        spacing: 6px;
+        alignment: stretch;
+        HorizontalLayout {
+            y: 1px;
+            height: 26px;
+            spacing: 5px;
+            MediaTogglePill {
+                text: "Photos";
+                icon: Icons.photo;
+                active: root.filter-photos;
+                clicked => { root.filter-photos = !root.filter-photos; root.apply-filter(); }
+            }
+            MediaTogglePill {
+                text: "Videos";
+                icon: Icons.video;
+                active: root.filter-videos;
+                clicked => { root.filter-videos = !root.filter-videos; root.apply-filter(); }
+            }
+            MediaTogglePill {
+                text: "RAW";
+                icon: Icons.camera;
+                active: root.filter-raw;
+                clicked => { root.filter-raw = !root.filter-raw; root.apply-filter(); }
+            }
+        }
+        Separator { }
+        search-input := Field {
+            horizontal-stretch: 1;
+            min-width: 120px;
+            icon: Icons.search;
+            show-clear: true;
+            placeholder: "Search filename, camera, lens…";
+            label: "Search library";
+            text <=> root.search-filter;
+            edited(_) => { root.schedule-filter(); }
+            accepted => { root.apply-filter(); }
+        }
+        // Status dot only (green = ready/live, orange = busy / pending / paused / error)
+        Rectangle {
+            width: 16px;
+            height: 28px;
+            accessible-role: text;
+            accessible-label: root.filter-error != "" ? root.filter-error : root.busy ? "Scanning folder" : root.watch-paused ? "Folder updates paused" : root.filter-pending ? "Updating filter" : "Filters active";
+            Rectangle {
+                x: 4px;
+                y: 10px;
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: root.dot-orange ? #f0883e : #3fb950;
+            }
+        }
+    }
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border; }
+}
+
+export component LibraryFilterDrawer inherits Rectangle {
+    in property <length> max-drawer-height: 240px;
+    in-out property <int> rating-filter;
+    in-out property <int> rating-mode;
+    in-out property <int> rejected-filter;
+    in-out property <string> dim-width;
+    in-out property <int> dim-width-op;
+    in-out property <string> dim-height;
+    in-out property <int> dim-height-op;
+    in-out property <int> date-preset;
+    in-out property <string> date-from;
+    in-out property <string> date-to;
+    in property <[string]> camera-options: ["All cameras"];
+    in-out property <int> camera-index;
+    in property <[string]> lens-options: ["All lenses"];
+    in-out property <int> lens-index;
+    in property <[string]> format-options: ["All formats"];
+    in-out property <int> format-index;
+    in-out property <string> size-min;
+    in-out property <string> size-max;
+    in-out property <int> orientation-filter;
+    in-out property <bool> gps-only;
+    in property <string> filter-error;
+    callback apply-filter();
+    callback schedule-filter();
+    callback apply-date-preset(int);
+
+    private property <bool> wide-drawer: root.width >= 1080px;
+    private property <bool> medium-drawer: root.width >= 760px && root.width < 1080px;
+
+    background: Theme.background;
+    height: min(drawer-content.preferred-height, max(96px, root.max-drawer-height)) + 1px;
+    drawer-scroll := ScrollView {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height - 1px;
+        horizontal-scrollbar-policy: always-off;
+        vertical-scrollbar-policy: as-needed;
+        content-width: self.visible-width;
+        content-height: drawer-content.preferred-height;
+        drawer-content := VerticalLayout {
+            width: drawer-scroll.visible-width;
+            padding-left: 20px;
+            padding-right: 20px;
+            padding-top: 10px;
+            padding-bottom: 10px;
+            spacing: 10px;
+
+            // Wide (>= 1080px): 2 tightly packed rows
+            if root.wide-drawer: VerticalLayout {
+                spacing: 10px;
+                HorizontalLayout {
+                    spacing: 12px;
+                    RatingCullingGroup {
+                        rating-filter <=> root.rating-filter;
+                        rating-mode <=> root.rating-mode;
+                        rejected-filter <=> root.rejected-filter;
+                        apply-filter => { root.apply-filter(); }
+                    }
+                    DrawerDivider { }
+                    DimensionsGroup {
+                        dim-width <=> root.dim-width;
+                        dim-width-op <=> root.dim-width-op;
+                        dim-height <=> root.dim-height;
+                        dim-height-op <=> root.dim-height-op;
+                        apply-filter => { root.apply-filter(); }
+                        schedule-filter => { root.schedule-filter(); }
+                    }
+                    DrawerDivider { }
+                    DateTakenGroup {
+                        date-preset <=> root.date-preset;
+                        date-from <=> root.date-from;
+                        date-to <=> root.date-to;
+                        apply-filter => { root.apply-filter(); }
+                        apply-date-preset(p) => { root.apply-date-preset(p); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    GearFormatGroup {
+                        camera-options: root.camera-options;
+                        camera-index <=> root.camera-index;
+                        lens-options: root.lens-options;
+                        lens-index <=> root.lens-index;
+                        format-options: root.format-options;
+                        format-index <=> root.format-index;
+                        apply-filter => { root.apply-filter(); }
+                    }
+                    DrawerDivider { }
+                    FileSizeTraitsGroup {
+                        size-min <=> root.size-min;
+                        size-max <=> root.size-max;
+                        orientation-filter <=> root.orientation-filter;
+                        gps-only <=> root.gps-only;
+                        apply-filter => { root.apply-filter(); }
+                        schedule-filter => { root.schedule-filter(); }
+                    }
+                }
+            }
+
+            // Medium (760px..1080px): 3 compact rows
+            if root.medium-drawer: VerticalLayout {
+                spacing: 10px;
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: start;
+                    RatingCullingGroup {
+                        rating-filter <=> root.rating-filter;
+                        rating-mode <=> root.rating-mode;
+                        rejected-filter <=> root.rejected-filter;
+                        apply-filter => { root.apply-filter(); }
+                    }
+                    DrawerDivider { }
+                    DimensionsGroup {
+                        dim-width <=> root.dim-width;
+                        dim-width-op <=> root.dim-width-op;
+                        dim-height <=> root.dim-height;
+                        dim-height-op <=> root.dim-height-op;
+                        apply-filter => { root.apply-filter(); }
+                        schedule-filter => { root.schedule-filter(); }
+                    }
+                }
+                DateTakenGroup {
+                    date-preset <=> root.date-preset;
+                    date-from <=> root.date-from;
+                    date-to <=> root.date-to;
+                    apply-filter => { root.apply-filter(); }
+                    apply-date-preset(p) => { root.apply-date-preset(p); }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    GearFormatGroup {
+                        camera-options: root.camera-options;
+                        camera-index <=> root.camera-index;
+                        lens-options: root.lens-options;
+                        lens-index <=> root.lens-index;
+                        format-options: root.format-options;
+                        format-index <=> root.format-index;
+                        apply-filter => { root.apply-filter(); }
+                    }
+                    DrawerDivider { }
+                    FileSizeTraitsGroup {
+                        size-min <=> root.size-min;
+                        size-max <=> root.size-max;
+                        orientation-filter <=> root.orientation-filter;
+                        gps-only <=> root.gps-only;
+                        apply-filter => { root.apply-filter(); }
+                        schedule-filter => { root.schedule-filter(); }
+                    }
+                }
+            }
+
+            // Narrow (< 760px): clean vertical stack
+            if !root.wide-drawer && !root.medium-drawer: VerticalLayout {
+                spacing: 10px;
+                RatingCullingGroup {
+                    rating-filter <=> root.rating-filter;
+                    rating-mode <=> root.rating-mode;
+                    rejected-filter <=> root.rejected-filter;
+                    apply-filter => { root.apply-filter(); }
+                }
+                DimensionsGroup {
+                    dim-width <=> root.dim-width;
+                    dim-width-op <=> root.dim-width-op;
+                    dim-height <=> root.dim-height;
+                    dim-height-op <=> root.dim-height-op;
+                    apply-filter => { root.apply-filter(); }
+                    schedule-filter => { root.schedule-filter(); }
+                }
+                DateTakenGroup {
+                    date-preset <=> root.date-preset;
+                    date-from <=> root.date-from;
+                    date-to <=> root.date-to;
+                    apply-filter => { root.apply-filter(); }
+                    apply-date-preset(p) => { root.apply-date-preset(p); }
+                }
+                GearFormatGroup {
+                    camera-options: root.camera-options;
+                    camera-index <=> root.camera-index;
+                    lens-options: root.lens-options;
+                    lens-index <=> root.lens-index;
+                    format-options: root.format-options;
+                    format-index <=> root.format-index;
+                    apply-filter => { root.apply-filter(); }
+                }
+                FileSizeTraitsGroup {
+                    size-min <=> root.size-min;
+                    size-max <=> root.size-max;
+                    orientation-filter <=> root.orientation-filter;
+                    gps-only <=> root.gps-only;
+                    apply-filter => { root.apply-filter(); }
+                    schedule-filter => { root.schedule-filter(); }
+                }
+            }
+
+            if root.filter-error != "": Text {
+                text: root.filter-error;
+                color: Theme.danger;
+                font-size: 11px;
+            }
+        }
+    }
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border; }
+}
+
+export component LibraryActiveChipsBar inherits Rectangle {
+    in property <[FilterChip]> active-chips;
+    callback remove-filter-chip(string);
+    callback clear-filters();
+
+    height: 38px;
+    background: Theme.surface;
+    HorizontalLayout {
+        y: 4px;
+        height: 30px;
+        padding-left: 20px;
+        padding-right: 20px;
+        spacing: 6px;
+        Text {
+            text: "Active:";
+            color: Theme.muted;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+        chips-scroll := ScrollView {
+            horizontal-stretch: 1;
+            height: 30px;
+            horizontal-scrollbar-policy: as-needed;
+            vertical-scrollbar-policy: always-off;
+            content-width: max(self.visible-width, chips-row.preferred-width);
+            content-height: self.visible-height;
+            chips-row := HorizontalLayout {
+                y: (chips-scroll.visible-height - 22px) / 2;
+                height: 22px;
+                spacing: 6px;
+                alignment: start;
+                for chip in root.active-chips: ActiveChipPill {
+                    label: chip.label;
+                    remove => { root.remove-filter-chip(chip.key); }
+                }
+            }
+        }
+        Rectangle {
+            width: clear-all-btn.preferred-width;
+            height: 30px;
+            clear-all-btn := ToolButton {
+                y: 4px;
+                text: "Clear all";
+                height: 22px;
+                content-inset: 6px;
+                clicked => { root.clear-filters(); }
+            }
+        }
+    }
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border; }
+}

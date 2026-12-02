@@ -1,0 +1,41 @@
+import "../assets/fonts/Inter.ttf";
+import { ToolButton } from "../components/tool-button.slint";
+import { Field } from "../components/field.slint";
+import { Choice } from "../components/choice.slint";
+import { KeyHint } from "../components/key-hint.slint";
+import { Toast } from "../components/toast.slint";
+import { Icons } from "../icons.slint";
+import { Theme } from "../theme.slint";
+
+export component ControlsPreview inherits Window {
+    default-font-family: "Inter";
+    width: 720px;
+    height: 520px;
+    background: Theme.background;
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+        HorizontalLayout {
+            spacing: 8px;
+            ToolButton { text: "Open folder"; icon: Icons.folder; }
+            ToolButton { text: "RAW + JPEG"; icon: Icons.layers; chip: true; active: true; }
+            ToolButton { text: "Apply"; primary: true; }
+            ToolButton { text: "Move to trash"; icon: Icons.trash; danger: true; }
+            ToolButton { text: "Not paired"; enabled: false; icon: Icons.layers; }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Choice { label: "Date grouping"; model: ["No groups", "By day", "By month"]; current-index: 1; }
+            Choice { label: "Long sort menu"; model: ["Name", "Date taken", "Date modified", "Date added", "File type", "File size", "Rating", "Folder", "Resolution", "Date source", "Duration", "Camera", "Lens", "Focal length", "ISO", "Aperture", "Shutter speed"]; current-index: 16; suffix: " ↓"; }
+            Choice { label: "Empty choices"; model: []; }
+            Field { placeholder: "Camera"; }
+            Field { placeholder: "From date"; text: "2026-10-01"; }
+        }
+        HorizontalLayout {
+            spacing: 12px;
+            KeyHint { keys: ["Ctrl", "Shift", "C"]; }
+            Toast { message: "Copied image"; }
+            Toast { message: "ibis v1.1.0 is available. Open Settings to update."; dismiss => { self.visible = false; } }
+        }
+    }
+}

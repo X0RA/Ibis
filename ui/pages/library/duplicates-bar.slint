@@ -1,0 +1,233 @@
+import { ScrollView } from "std-widgets.slint";
+import { ToolButton } from "../../components/tool-button.slint";
+import { Icons } from "../../icons.slint";
+import { Theme } from "../../theme.slint";
+
+component PresetMenu inherits Rectangle {
+    in property <[string]> model;
+    in property <string> text: "Auto-select…";
+    in property <string> label: "Auto-select duplicates";
+    in property <bool> enabled: true;
+    in property <length> popup-min-width: 224px;
+    callback selected(int);
+
+    private property <int> cursor: 0;
+    private property <length> menu-height: min(root.model.length * 32px, 320px);
+    private property <length> menu-y;
+    private property <length> popup-width: max(root.width, root.popup-min-width);
+
+    function reveal-cursor() {
+        root.menu-y = -clamp(
+            root.cursor * 32px - (root.menu-height - 32px) / 2,
+            0px,
+            max(0px, root.model.length * 32px - root.menu-height)
+        );
+    }
+
+    function choose(index: int) {
+        root.selected(index);
+        popup.close();
+    }
+
+    height: 28px;
+    min-width: button.min-width;
+    preferred-width: self.min-width;
+    horizontal-stretch: 0;
+    forward-focus: button;
+    accessible-role: combobox;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+
+    button := ToolButton {
+        width: parent.width;
+        height: parent.height;
+        chip: true;
+        enabled: root.enabled;
+        right-inset: 24px;
+        text: root.text;
+        align-left: true;
+        clicked => {
+            if root.enabled {
+                root.cursor = 0;
+                root.reveal-cursor();
+                popup.show();
+            }
+        }
+    }
+
+    Image {
+        x: parent.width - 18px;
+        y: 8px;
+        width: 12px;
+        height: 12px;
+        source: Icons.chevron;
+        colorize: root.enabled ? Theme.muted : Theme.disabled;
+    }
+
+    popup := PopupWindow {
+        x: root.width - root.popup-width;
+        y: root.height + 4px;
+        width: root.popup-width;
+        height: root.menu-height + 8px;
+        forward-focus: menu-focus;
+
+        Rectangle {
+            background: Theme.raised;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: Theme.control-border;
+        }
+
+        menu-focus := FocusScope {
+            key-pressed(event) => {
+                if event.text == Key.UpArrow {
+                    root.cursor = max(0, root.cursor - 1);
+                    root.reveal-cursor();
+                    return accept;
+                }
+                if event.text == Key.DownArrow {
+                    root.cursor = min(root.model.length - 1, root.cursor + 1);
+                    root.reveal-cursor();
+                    return accept;
+                }
+                if event.text == Key.Return {
+                    root.choose(root.cursor);
+                    return accept;
+                }
+                if event.text == Key.Escape {
+                    popup.close();
+                    return accept;
+                }
+                return reject;
+            }
+
+            menu-scroll := ScrollView {
+                x: 4px;
+                y: 4px;
+                width: parent.width - 8px;
+                height: parent.height - 8px;
+                horizontal-scrollbar-policy: always-off;
+                content-width: self.visible-width;
+                content-height: root.model.length * 32px;
+                content-y <=> root.menu-y;
+
+                for option[index] in root.model: ToolButton {
+                    x: 0px;
+                    y: index * 32px;
+                    width: menu-scroll.visible-width;
+                    text: option;
+                    height: 32px;
+                    active: index == root.cursor;
+                    align-left: true;
+                    clicked => { root.choose(index); }
+                }
+            }
+        }
+    }
+}
+
+export component DuplicatesBar inherits Rectangle {
+    in property <int> group-count;
+    in property <int> file-count;
+    in property <string> reclaimable-label;
+    in property <bool> busy: false;
+
+    callback select-preset(int);
+    callback rescan();
+    callback exit-duplicates();
+
+    private property <bool> can-select: !root.busy && root.group-count > 0;
+    private property <bool> compact: root.width < 720px;
+    private property <string> summary-text:
+        root.group-count == 0
+            ? "No exact duplicates found"
+            : (root.group-count == 1 ? "1 duplicate group" : root.group-count + " duplicate groups")
+                + " · "
+                + (root.file-count == 1 ? "1 file" : root.file-count + " files")
+                + (root.reclaimable-label != "" ? " · " + root.reclaimable-label : "");
+
+    height: 40px;
+    background: #1b1714;
+
+    HorizontalLayout {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height - 1px;
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 6px;
+        padding-bottom: 5px;
+        spacing: 6px;
+
+        Rectangle {
+            width: 16px;
+            horizontal-stretch: 0;
+            Image {
+                y: (parent.height - 16px) / 2;
+                width: 16px;
+                height: 16px;
+                source: Icons.layers;
+                colorize: #e5a95c;
+                image-fit: contain;
+            }
+        }
+
+        Text {
+            min-width: 0px;
+            horizontal-stretch: 1;
+            text: root.summary-text;
+            color: Theme.foreground;
+            font-size: 12px;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        ToolButton {
+            text: root.compact ? "Select copies" : "Select -1 / (1) / copy";
+            label: "Select copy-named duplicates";
+            chip: true;
+            primary: root.can-select;
+            enabled: root.can-select;
+            clicked => { root.select-preset(0); }
+        }
+
+        PresetMenu {
+            text: "Auto-select…";
+            label: "Auto-select duplicates";
+            enabled: root.can-select;
+            model: [
+                "Copy-named (-1, (1), copy)",
+                "Keep shortest name",
+                "Keep oldest / shallowest",
+                "Keep highest rated",
+            ];
+            selected(index) => { root.select-preset(index); }
+        }
+
+        ToolButton {
+            icon: Icons.refresh;
+            icon-only: true;
+            chip: true;
+            label: "Rescan duplicates";
+            enabled: !root.busy;
+            clicked => { root.rescan(); }
+        }
+
+        ToolButton {
+            text: root.compact ? "Exit" : "Exit duplicates";
+            label: "Exit duplicate mode";
+            chip: true;
+            clicked => { root.exit-duplicates(); }
+        }
+    }
+
+    Rectangle {
+        x: 0px;
+        y: parent.height - 1px;
+        width: parent.width;
+        height: 1px;
+        background: #3d2f22;
+    }
+}

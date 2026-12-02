@@ -1,0 +1,818 @@
+import { SettingsPage } from "pages/settings/settings-page.slint";
+import { VideoPage } from "pages/viewer/video-viewer-page.slint";
+import { ViewerPage } from "pages/viewer/photo-viewer-page.slint";
+import { LibraryPage } from "pages/library/library-page.slint";
+import { HomePage } from "pages/home-page.slint";
+import { ImportDevicesPage } from "pages/import/import-devices-page.slint";
+import { ImportBrowserPage } from "pages/import/import-browser-page.slint";
+import { Theme } from "theme.slint";
+import { ImageRow, LibraryBand, DetailRow, DateMark, FilterChip, ContextItem } from "media-types.slint";
+import { DeviceInfo, ImportMediaItem, ImportMediaRow, SourceAppChoice } from "pages/import/import-types.slint";
+import { CalendarDate, CalendarLogic } from "components/date-field.slint";
+import { Palette } from "std-widgets.slint";
+import { Toast } from "components/toast.slint";
+import { Filmstrip } from "pages/viewer/filmstrip.slint";
+import { InfoPanel } from "pages/viewer/info-panel.slint";
+import { ViewerHeader } from "pages/viewer/viewer-header.slint";
+import "assets/fonts/Inter.ttf";
+
+export { ImageRow, LibraryBand, DetailRow, DateMark, FilterChip, ContextItem }
+export { DeviceInfo, ImportMediaItem, ImportMediaRow, SourceAppChoice, CalendarDate, CalendarLogic }
+
+export component AppWindow inherits Window {
+    // Active top-level page: 0 = Home, 1 = Library, 2 = ImportDevices, 3 = ImportBrowser
+    in-out property <int> active-page: 0;
+    in property <bool> is-macos: false;
+    in property <bool> import-supported: true;
+    in-out property <bool> show-hidden-iphone-gallery: true;
+    callback change-show-hidden-gallery(bool);
+    callback go-home();
+    callback resume-library();
+    callback open-import();
+
+    in property <bool> write-metadata;
+    in property <bool> use-exiv2-default: false;
+    in property <string> exif-decoder-cli-override;
+    in property <string> metadata-settings-status;
+    in property <bool> scan-by-extension: false;
+    in property <string> scan-filter-cli-override;
+    in property <string> scan-filter-settings-status;
+    in property <bool> edit-busy;
+    in property <string> settings-status;
+    in property <string> app-version;
+    in property <bool> update-development: true;
+    in property <bool> update-supported: false;
+    in property <bool> update-busy: false;
+    in property <string> update-error;
+    in property <string> update-status;
+    in property <string> update-latest;
+    in property <bool> update-installable: false;
+    in property <bool> update-installed: false;
+    in property <string> update-url;
+    in property <bool> auto-update-check: true;
+    callback check-app-update();
+    callback install-app-update();
+    callback change-auto-update-check(bool);
+    callback open-update-release(string);
+    in property <string> update-notice;
+    callback dismiss-update-notice();
+    in-out property <bool> settings-open;
+    callback change-metadata-mode(bool);
+    callback change-exiv2-default(bool);
+    callback change-scan-filter(bool);
+
+    public function open-settings() {
+        root.settings-open = true;
+        root.slideshow = false;
+        if root.is-video { root.video-pause(true); }
+    }
+    public function close-settings() {
+        root.settings-open = false;
+        if root.viewer-open {
+            root.focus-viewer();
+        } else if root.active-page == 1 {
+            root.focus-library();
+        } else if root.active-page == 0 {
+            home-page.focus-content();
+        } else if root.active-page == 2 {
+            import-devices-page.focus-content();
+        } else if root.active-page == 3 {
+            import-browser-page.focus-content();
+        }
+    }
+
+    // Library & Viewer properties
+    in property <[ImageRow]> images;
+    in property <[LibraryBand]> bands;
+    in property <[LibraryBand]> visible-bands;
+    in property <[ImageRow]> filmstrip;
+    in property <[DateMark]> date-marks;
+    in property <float> date-cursor;
+    in property <string> info;
+    in property <[DetailRow]> details;
+    in property <string> media-kind;
+    in property <float> slide-progress;
+    in-out property <bool> info-open: true;
+    changed slideshow => { if root.slideshow { root.info-open = false; } }
+    in-out property <bool> watch-paused: false;
+    in-out property <bool> grid: true;
+    in-out property <int> group-mode: 1;
+    in property <int> library-visible-count;
+    in property <int> library-total-count;
+    in-out property <bool> filter-photos;
+    in-out property <bool> filter-videos;
+    in-out property <bool> filter-raw;
+    in-out property <string> search-filter;
+    in-out property <int> rating-filter;
+    in-out property <int> rating-mode;
+    in-out property <int> rejected-filter;
+    in-out property <string> dim-width;
+    in-out property <int> dim-width-op;
+    in-out property <string> dim-height;
+    in-out property <int> dim-height-op;
+    in-out property <int> date-preset;
+    in-out property <string> date-from;
+    in-out property <string> date-to;
+    in property <[string]> camera-options: ["All cameras"];
+    in-out property <int> camera-index;
+    in property <[string]> lens-options: ["All lenses"];
+    in-out property <int> lens-index;
+    in property <[string]> format-options: ["All formats"];
+    in-out property <int> format-index;
+    in-out property <string> size-min;
+    in-out property <string> size-max;
+    in-out property <int> orientation-filter;
+    in-out property <bool> gps-only;
+    in-out property <bool> pair-files: true;
+    in-out property <bool> filters-open;
+    in property <[FilterChip]> active-filter-chips;
+    in property <int> drawer-filter-count;
+    in property <string> library-filter-error;
+    in property <bool> library-filter-pending;
+    in property <bool> has-pair;
+    in property <int> rotation;
+    in-out property <int> rating;
+    in-out property <bool> rejected;
+    in-out property <bool> slideshow;
+    in-out property <int> slide-seconds: 5;
+    in-out property <string> action-status;
+    in-out property <int> notice-id;
+    callback filmstrip-capacity(int);
+    changed width => { root.filmstrip-capacity(max(1, floor((root.width - 32px) / 64px))); }
+    callback action(string);
+    callback set-rating(int);
+    callback apply-filter();
+    callback schedule-filter();
+    callback apply-date-preset(int);
+    callback remove-filter-chip(string);
+    callback clear-filters();
+    callback context-item-info(string) -> ContextItem;
+    callback context-open(string);
+    callback context-rate(string, int);
+    callback context-toggle-reject(string);
+    callback context-rotate(string);
+    callback context-action(string, string);
+    callback filter-by-dimensions(string);
+    callback filter-by-camera(string);
+    callback filter-by-format(string);
+
+    // Keybinds, Select mode, Organize modal, Undo confirm, Duplicate scanner
+    in-out property <bool> keybinds-open: false;
+    in-out property <bool> select-mode: false;
+    in property <int> selected-count: 0;
+    in property <bool> duplicate-mode: false;
+    in property <bool> duplicate-scanning: false;
+    in property <string> duplicate-scan-stage;
+    in property <int> duplicate-scan-completed: 0;
+    in property <int> duplicate-scan-total: 0;
+    in property <float> duplicate-scan-progress: 0.0;
+    in property <int> duplicate-group-count: 0;
+    in property <int> duplicate-file-count: 0;
+    in property <string> duplicate-reclaimable;
+
+    in property <int> organize-phase: 0;
+    in property <int> organize-selected-count: 0;
+    in-out property <int> organize-action-mode: 0;
+    in property <string> organize-destination;
+    in-out property <int> organize-primary-axis: 1;
+    in-out property <int> organize-secondary-axis: 0;
+    in-out property <int> organize-date-format: 1;
+    in-out property <bool> organize-include-pairs: true;
+    in-out property <int> organize-collision-policy: 0;
+    in-out property <bool> organize-remove-empty-dirs: false;
+    in property <string> organize-preview-summary;
+    in property <[string]> organize-preview-examples;
+    in property <int> organize-completed: 0;
+    in property <int> organize-total: 0;
+    in property <string> organize-current-name;
+    in property <float> organize-progress: 0.0;
+    in property <string> organize-conflict-file-name;
+    in property <string> organize-conflict-target-path;
+    in property <string> organize-conflict-renamed-name;
+    in property <string> organize-conflict-sizes;
+    in property <int> organize-conflict-remaining: 0;
+    in-out property <bool> organize-conflict-remember: false;
+    in property <bool> organize-summary-cancelled: false;
+    in property <string> organize-summary-title;
+    in property <string> organize-summary-detail;
+    in property <string> organize-summary-destination;
+    in property <string> organize-summary-error;
+
+    in property <bool> undo-confirm-open: false;
+    in property <bool> undo-confirm-is-copy: false;
+    in property <int> undo-confirm-count: 0;
+    in property <string> undo-confirm-destination;
+    in property <string> undo-confirm-detail;
+
+    callback toggle-select-mode();
+    callback exit-select-mode();
+    callback toggle-item-selected(string, bool);
+    callback select-all-visible();
+    callback clear-selection();
+    callback invert-selection();
+    callback trash-selected();
+
+    callback open-organize();
+    callback organize-close();
+    callback organize-choose-destination();
+    callback organize-config-changed();
+    callback organize-start();
+    callback organize-cancel();
+    callback organize-resolve-conflict(bool, bool);
+    callback organize-open-destination();
+
+    callback undo-organize-confirm();
+    callback undo-organize-cancel();
+
+    callback toggle-duplicate-mode();
+    callback duplicate-rescan();
+    callback duplicate-cancel-scan();
+    callback duplicate-select-preset(int);
+
+    callback layout-changed(int, float);
+    callback request-thumbnails(float, float);
+    in property <string> folder;
+    in property <string> status;
+    in property <bool> busy;
+    in property <int> scan-completed;
+    in property <int> scan-total: -1;
+    callback choose-folder();
+    callback sort-library(int);
+    callback select-sort-column(int);
+    callback toggle-sort-direction();
+    in property <int> sort-column: 1;
+    in property <bool> sort-descending;
+    callback open-photo(int);
+    callback navigate(int);
+    callback close-photo();
+    callback viewer-escape();
+    callback toggle-fullscreen();
+    callback jump-item(bool);
+    callback video-rotate(int);
+    callback video-frame-step(bool);
+    in-out property <int> library-selection: -1;
+    callback set-full-quality(bool);
+    in-out property <bool> full-quality;
+    in-out property <bool> viewer-open;
+    in-out property <bool> viewer-from-import;
+    in property <bool> is-video;
+    in property <image> video-texture;
+    in-out property <float> video-texture-width;
+    in-out property <float> video-texture-height;
+    in property <bool> video-available;
+    in property <bool> video-loading;
+    in property <string> video-error;
+    in property <bool> video-paused;
+    in property <bool> video-ended;
+    in-out property <float> video-position;
+    in property <float> video-duration;
+    in-out property <float> video-volume: 100;
+    in property <bool> video-muted;
+    callback video-pause(bool);
+    callback video-seek(float);
+    callback video-set-volume(float);
+    callback video-mute(bool);
+    in property <image> photo;
+    in property <float> photo-width;
+    in property <float> photo-height;
+    in property <float> photo-original-width;
+    in property <string> photo-title;
+    in property <string> photo-position;
+    in property <string> photo-status;
+    in property <string> photo-error;
+    in property <bool> photo-loading;
+    in property <bool> photo-full;
+    in property <bool> can-previous;
+    in property <bool> can-next;
+    in-out property <int> photo-revision;
+
+    // Device import properties & callbacks
+    in property <[DeviceInfo]> import-devices;
+    in property <bool> import-devices-scanning: false;
+    in property <string> import-devices-error;
+    callback import-refresh-devices();
+    callback import-device-selected(string, string);
+
+    in property <string> import-device-name;
+    in property <[ImportMediaRow]> import-media-rows;
+    in property <bool> import-loading;
+    in property <bool> import-opening;
+    in property <string> import-scan-status: "Connecting to device…";
+    in property <float> import-download-progress;
+    in property <bool> import-download-total-known;
+    in property <string> import-download-details;
+    in property <string> import-media-error;
+    in property <string> import-filter-error;
+    in property <string> import-open-status;
+    in property <int> import-total-count;
+    in property <bool> import-phone-browser;
+    in property <int> import-unclassified-count;
+    in-out property <int> import-gallery-filter;
+    in property <int> import-match-count;
+    in property <int> import-selected-count;
+    in property <int> import-page-number: 1;
+    in property <int> import-page-count: 1;
+    out property <int> import-columns: import-browser-page.columns;
+    in-out property <string> import-search;
+    in-out property <string> import-date-from;
+    in-out property <string> import-date-to;
+    in-out property <string> import-size-min;
+    in-out property <string> import-size-max;
+    in-out property <int> import-kind-filter;
+    in-out property <int> import-sort-order;
+    in-out property <int> import-capture-filter;
+    in-out property <int> import-origin-filter;
+    in-out property <string> import-camera-filter;
+    in-out property <string> import-source-app-filter;
+    in-out property <string> import-source-app-label;
+    in property <[SourceAppChoice]> import-source-app-options;
+    in-out property <bool> import-show-filters;
+
+    in-out property <bool> import-setup-open;
+    in property <string> import-dest;
+    in-out property <int> import-subfolder-mode;
+    in property <string> import-example-path;
+
+    in property <bool> import-running;
+    in property <int> import-file-index;
+    in property <int> import-file-total;
+    in property <string> import-current-name;
+    in property <float> import-progress;
+    in property <string> import-details;
+
+    in property <bool> import-conflict-open;
+    in property <string> import-conflict-file-name;
+    in property <string> import-conflict-target-path;
+    in property <string> import-conflict-renamed-name;
+    in property <string> import-conflict-sizes;
+    in property <int> import-conflict-remaining;
+    in-out property <bool> import-conflict-remember;
+
+    in property <bool> import-summary-open;
+    in property <bool> import-summary-cancelled;
+    in property <string> import-summary-destination;
+    in property <int> import-summary-copied;
+    in property <int> import-summary-renamed;
+    in property <int> import-summary-skipped;
+    in property <int> import-summary-failed;
+    in property <string> import-summary-error;
+
+    callback import-back-to-devices();
+    callback import-apply-filters();
+    callback import-source-app-search(string);
+    callback import-page-requested(int);
+    callback import-columns-changed();
+    callback import-toggle-selected(string, bool);
+    callback import-select-all();
+    callback import-clear-selection();
+    callback import-open-media(string);
+    callback import-open-selected();
+    callback import-cancel-open();
+    callback import-open-setup();
+    callback import-choose-dest();
+    callback import-subfolder-changed(int);
+    callback import-start();
+    callback import-cancel();
+    callback import-resolve-conflict(bool, bool);
+    callback import-summary-back();
+    callback import-summary-open-folder();
+
+    public function focus-home() { home-page.focus-content(); }
+    public function focus-library() { library.focus-content(); }
+    public function focus-import-devices() { import-devices-page.focus-content(); }
+    public function focus-import-browser() { import-browser-page.focus-content(); }
+    public function focus-viewer() {
+        if root.is-video { video-viewer.focus-content(); }
+        else { photo-viewer.focus-content(); }
+    }
+
+    title: "ibis";
+    icon: @image-url("assets/appicon.png");
+    preferred-width: 1200px;
+    preferred-height: 720px;
+    min-width: 640px;
+    min-height: 480px;
+    default-font-family: "Inter";
+    default-font-size: 13px;
+    background: Theme.background;
+    init => { Palette.color-scheme = ColorScheme.dark; }
+
+    shortcuts := FocusScope {
+        min-width: 0px; min-height: 0px; preferred-width: 0px; preferred-height: 0px;
+        max-width: 100000px; max-height: 100000px; horizontal-stretch: 1; vertical-stretch: 1;
+        capture-key-pressed(event) => {
+            if root.settings-open {
+                if event.text == Key.Escape { root.close-settings(); return accept; }
+                return reject;
+            }
+            if !root.viewer-open { return reject; }
+            if !root.viewer-from-import && event.text == Key.LeftArrow && !event.modifiers.shift { if root.can-previous { root.navigate(-1); } return accept; }
+            if !root.viewer-from-import && event.text == Key.RightArrow && !event.modifiers.shift { if root.can-next { root.navigate(1); } return accept; }
+            if !root.viewer-from-import && event.text == Key.Home { root.jump-item(false); return accept; }
+            if !root.viewer-from-import && event.text == Key.End { root.jump-item(true); return accept; }
+            if event.text == Key.Escape { root.viewer-escape(); return accept; }
+            if event.text == Key.Backspace { root.close-photo(); return accept; }
+            if event.text == "f" || event.text == "F" || event.text == Key.F11 { root.toggle-fullscreen(); return accept; }
+            if event.text == "i" || event.text == "I" { root.info-open = !root.info-open; root.focus-viewer(); return accept; }
+            if event.text == "r" || event.text == "R" { root.action("rotate"); return accept; }
+            if !root.viewer-from-import && (event.text == "b" || event.text == "B") { root.action("pair"); return accept; }
+            if !root.viewer-from-import && (event.text == "s" || event.text == "S") { root.slideshow = !root.slideshow; root.focus-viewer(); return accept; }
+            if !root.viewer-from-import && (event.text == "x" || event.text == "X") { root.action("reject"); return accept; }
+            // Slint's winit backend maps physical Command (⌘) to modifiers.control on macOS.
+            if event.modifiers.control && (event.text == "c" || event.text == "C") {
+                if !root.viewer-from-import || !event.modifiers.shift {
+                    root.action(event.modifiers.shift ? "copy-path" : "copy-image");
+                    return accept;
+                }
+            }
+            if !root.viewer-from-import && event.modifiers.control && (event.text == "z" || event.text == "Z") { root.action("undo"); return accept; }
+            if !root.viewer-from-import && event.text == Key.Delete { root.action("trash"); return accept; }
+            return reject;
+        }
+
+        home-page := HomePage {
+            min-width: 0px; min-height: 0px; preferred-width: 0px; preferred-height: 0px;
+            max-width: 100000px; max-height: 100000px; horizontal-stretch: 1; vertical-stretch: 1;
+            visible: root.active-page == 0 && !root.viewer-open && !root.settings-open;
+            import-supported: root.import-supported;
+            has-library: root.folder != "";
+            current-folder: root.folder;
+            status: root.status;
+            view-folder => { root.choose-folder(); }
+            resume-library => { root.resume-library(); }
+            open-import => { root.open-import(); }
+            open-settings => { root.open-settings(); }
+        }
+
+        library := LibraryPage {
+            min-width: 0px; min-height: 0px; preferred-width: 0px; preferred-height: 0px;
+            max-width: 100000px; max-height: 100000px; horizontal-stretch: 1; vertical-stretch: 1;
+            is-macos: root.is-macos;
+            edit-busy: root.edit-busy;
+            bands: root.bands; visible-bands: root.visible-bands; date-marks: root.date-marks; date-cursor: root.date-cursor;
+            visible-count: root.library-visible-count; total-count: root.library-total-count;
+            watch-paused <=> root.watch-paused;
+            grid <=> root.grid; group-mode <=> root.group-mode;
+            filter-photos <=> root.filter-photos; filter-videos <=> root.filter-videos; filter-raw <=> root.filter-raw;
+            search-filter <=> root.search-filter;
+            rating-filter <=> root.rating-filter; rating-mode <=> root.rating-mode;
+            rejected-filter <=> root.rejected-filter;
+            dim-width <=> root.dim-width; dim-width-op <=> root.dim-width-op;
+            dim-height <=> root.dim-height; dim-height-op <=> root.dim-height-op;
+            date-preset <=> root.date-preset; date-from <=> root.date-from; date-to <=> root.date-to;
+            camera-options: root.camera-options; camera-index <=> root.camera-index;
+            lens-options: root.lens-options; lens-index <=> root.lens-index;
+            format-options: root.format-options; format-index <=> root.format-index;
+            size-min <=> root.size-min; size-max <=> root.size-max;
+            orientation-filter <=> root.orientation-filter; gps-only <=> root.gps-only;
+            pair-files <=> root.pair-files;
+            filters-open <=> root.filters-open;
+            active-chips: root.active-filter-chips;
+            drawer-filter-count: root.drawer-filter-count;
+            filter-error: root.library-filter-error;
+            filter-pending: root.library-filter-pending;
+            apply-filter => { root.apply-filter(); }
+            schedule-filter => { root.schedule-filter(); }
+            apply-date-preset(preset) => { root.apply-date-preset(preset); }
+            remove-filter-chip(key) => { root.remove-filter-chip(key); }
+            clear-filters => { root.clear-filters(); }
+            context-item-info(path) => { root.context-item-info(path) }
+            context-open(path) => { root.context-open(path); }
+            context-rate(path, value) => { root.context-rate(path, value); }
+            context-toggle-reject(path) => { root.context-toggle-reject(path); }
+            context-rotate(path) => { root.context-rotate(path); }
+            context-action(name, path) => { root.context-action(name, path); }
+            filter-by-dimensions(path) => { root.filter-by-dimensions(path); }
+            filter-by-camera(path) => { root.filter-by-camera(path); }
+            filter-by-format(path) => { root.filter-by-format(path); }
+            keybinds-open <=> root.keybinds-open;
+            select-mode <=> root.select-mode;
+            selected-count: root.selected-count;
+            duplicate-mode: root.duplicate-mode;
+            duplicate-scanning: root.duplicate-scanning;
+            duplicate-scan-stage: root.duplicate-scan-stage;
+            duplicate-scan-completed: root.duplicate-scan-completed;
+            duplicate-scan-total: root.duplicate-scan-total;
+            duplicate-scan-progress: root.duplicate-scan-progress;
+            duplicate-group-count: root.duplicate-group-count;
+            duplicate-file-count: root.duplicate-file-count;
+            duplicate-reclaimable: root.duplicate-reclaimable;
+            organize-phase: root.organize-phase;
+            organize-selected-count: root.organize-selected-count;
+            organize-action-mode <=> root.organize-action-mode;
+            organize-destination: root.organize-destination;
+            organize-primary-axis <=> root.organize-primary-axis;
+            organize-secondary-axis <=> root.organize-secondary-axis;
+            organize-date-format <=> root.organize-date-format;
+            organize-include-pairs <=> root.organize-include-pairs;
+            organize-collision-policy <=> root.organize-collision-policy;
+            organize-remove-empty-dirs <=> root.organize-remove-empty-dirs;
+            organize-preview-summary: root.organize-preview-summary;
+            organize-preview-examples: root.organize-preview-examples;
+            organize-completed: root.organize-completed;
+            organize-total: root.organize-total;
+            organize-current-name: root.organize-current-name;
+            organize-progress: root.organize-progress;
+            organize-conflict-file-name: root.organize-conflict-file-name;
+            organize-conflict-target-path: root.organize-conflict-target-path;
+            organize-conflict-renamed-name: root.organize-conflict-renamed-name;
+            organize-conflict-sizes: root.organize-conflict-sizes;
+            organize-conflict-remaining: root.organize-conflict-remaining;
+            organize-conflict-remember <=> root.organize-conflict-remember;
+            organize-summary-cancelled: root.organize-summary-cancelled;
+            organize-summary-title: root.organize-summary-title;
+            organize-summary-detail: root.organize-summary-detail;
+            organize-summary-destination: root.organize-summary-destination;
+            organize-summary-error: root.organize-summary-error;
+            undo-confirm-open: root.undo-confirm-open;
+            undo-confirm-is-copy: root.undo-confirm-is-copy;
+            undo-confirm-count: root.undo-confirm-count;
+            undo-confirm-destination: root.undo-confirm-destination;
+            undo-confirm-detail: root.undo-confirm-detail;
+            toggle-select-mode => { root.toggle-select-mode(); }
+            exit-select-mode => { root.exit-select-mode(); }
+            toggle-item-selected(path, shift) => { root.toggle-item-selected(path, shift); }
+            select-all-visible => { root.select-all-visible(); }
+            clear-selection => { root.clear-selection(); }
+            invert-selection => { root.invert-selection(); }
+            trash-selected => { root.trash-selected(); }
+            open-organize => { root.open-organize(); }
+            organize-close => { root.organize-close(); }
+            organize-choose-destination => { root.organize-choose-destination(); }
+            organize-config-changed => { root.organize-config-changed(); }
+            organize-start => { root.organize-start(); }
+            organize-cancel => { root.organize-cancel(); }
+            organize-resolve-conflict(rename, all) => { root.organize-resolve-conflict(rename, all); }
+            organize-open-destination => { root.organize-open-destination(); }
+            undo-organize-confirm => { root.undo-organize-confirm(); }
+            undo-organize-cancel => { root.undo-organize-cancel(); }
+            toggle-duplicate-mode => { root.toggle-duplicate-mode(); }
+            duplicate-rescan => { root.duplicate-rescan(); }
+            duplicate-cancel-scan => { root.duplicate-cancel-scan(); }
+            duplicate-select-preset(preset) => { root.duplicate-select-preset(preset); }
+            layout-changed(columns, height) => { root.layout-changed(columns, height); }
+            request-thumbnails(y, h) => { root.request-thumbnails(y, h); }
+            action(name) => { root.action(name); }
+            selected-index <=> root.library-selection;
+            visible: root.active-page == 1 && !root.viewer-open && !root.settings-open;
+            images: root.images;
+            sort-column: root.sort-column; sort-descending: root.sort-descending;
+            sort-column-clicked(column) => { root.sort-library(column); }
+            sort-column-selected(column) => { root.select-sort-column(column); }
+            toggle-sort-direction => { root.toggle-sort-direction(); }
+            folder: root.folder;
+            status: root.status + (root.action-status != "" ? " · " + root.action-status : "");
+            busy: root.busy; scan-completed: root.scan-completed; scan-total: root.scan-total;
+            settings => { root.open-settings(); }
+            go-home => { root.go-home(); }
+            open-import => { root.open-import(); }
+            choose-folder => { root.choose-folder(); }
+            open-photo(index) => { root.open-photo(index); }
+        }
+
+        import-devices-page := ImportDevicesPage {
+            min-width: 0px; min-height: 0px; preferred-width: 0px; preferred-height: 0px;
+            max-width: 100000px; max-height: 100000px; horizontal-stretch: 1; vertical-stretch: 1;
+            visible: root.active-page == 2 && !root.viewer-open && !root.settings-open;
+            is-macos: root.is-macos;
+            import-supported: root.import-supported;
+            has-library: root.folder != "";
+            devices: root.import-devices;
+            scanning: root.import-devices-scanning;
+            scan-error: root.import-devices-error;
+            go-home => { root.go-home(); }
+            resume-library => { root.resume-library(); }
+            open-settings => { root.open-settings(); }
+            refresh-requested => { root.import-refresh-devices(); }
+            device-selected(locator, name) => { root.import-device-selected(locator, name); }
+        }
+
+        import-browser-page := ImportBrowserPage {
+            min-width: 0px; min-height: 0px; preferred-width: 0px; preferred-height: 0px;
+            max-width: 100000px; max-height: 100000px; horizontal-stretch: 1; vertical-stretch: 1;
+            visible: root.active-page == 3 && !root.viewer-open && !root.settings-open;
+            device-name: root.import-device-name;
+            media-rows: root.import-media-rows;
+            loading: root.import-loading;
+            opening: root.import-opening;
+            scan-status: root.import-scan-status;
+            download-progress: root.import-download-progress;
+            download-total-known: root.import-download-total-known;
+            download-details: root.import-download-details;
+            media-error: root.import-media-error;
+            filter-error: root.import-filter-error;
+            open-status: root.import-open-status;
+            total-count: root.import-total-count;
+            phone-browser: root.import-phone-browser;
+            show-hidden-gallery: root.show-hidden-iphone-gallery;
+            unclassified-count: root.import-unclassified-count;
+            gallery-filter <=> root.import-gallery-filter;
+            match-count: root.import-match-count;
+            selected-count: root.import-selected-count;
+            page-number: root.import-page-number;
+            page-count: root.import-page-count;
+            search <=> root.import-search;
+            date-from <=> root.import-date-from;
+            date-to <=> root.import-date-to;
+            size-min <=> root.import-size-min;
+            size-max <=> root.import-size-max;
+            kind-filter <=> root.import-kind-filter;
+            sort-order <=> root.import-sort-order;
+            capture-filter <=> root.import-capture-filter;
+            origin-filter <=> root.import-origin-filter;
+            camera-filter <=> root.import-camera-filter;
+            source-app-filter <=> root.import-source-app-filter;
+            source-app-label <=> root.import-source-app-label;
+            source-app-options: root.import-source-app-options;
+            show-filters <=> root.import-show-filters;
+            import-setup-open <=> root.import-setup-open;
+            import-dest: root.import-dest;
+            import-subfolder-mode <=> root.import-subfolder-mode;
+            import-example-path: root.import-example-path;
+            importing: root.import-running;
+            import-file-index: root.import-file-index;
+            import-file-total: root.import-file-total;
+            import-current-name: root.import-current-name;
+            import-progress: root.import-progress;
+            import-details: root.import-details;
+            conflict-open: root.import-conflict-open;
+            conflict-file-name: root.import-conflict-file-name;
+            conflict-target-path: root.import-conflict-target-path;
+            conflict-renamed-name: root.import-conflict-renamed-name;
+            conflict-sizes: root.import-conflict-sizes;
+            conflict-remaining: root.import-conflict-remaining;
+            conflict-remember <=> root.import-conflict-remember;
+            summary-open: root.import-summary-open;
+            summary-cancelled: root.import-summary-cancelled;
+            summary-destination: root.import-summary-destination;
+            summary-copied: root.import-summary-copied;
+            summary-renamed: root.import-summary-renamed;
+            summary-skipped: root.import-summary-skipped;
+            summary-failed: root.import-summary-failed;
+            summary-error: root.import-summary-error;
+            back-requested => { root.import-back-to-devices(); }
+            open-settings => { root.open-settings(); }
+            apply-filters => { root.import-apply-filters(); }
+            source-app-search(q) => { root.import-source-app-search(q); }
+            page-requested(d) => { root.import-page-requested(d); }
+            columns-changed => { root.import-columns-changed(); }
+            toggle-selected(id, shift) => { root.import-toggle-selected(id, shift); }
+            select-all => { root.import-select-all(); }
+            clear-selection => { root.import-clear-selection(); }
+            open-media(id) => { root.import-open-media(id); }
+            open-selected => { root.import-open-selected(); }
+            cancel-open => { root.import-cancel-open(); }
+            open-import-setup => { root.import-open-setup(); }
+            choose-import-dest => { root.import-choose-dest(); }
+            subfolder-mode-changed(idx) => { root.import-subfolder-changed(idx); }
+            start-import => { root.import-start(); }
+            cancel-import => { root.import-cancel(); }
+            resolve-conflict(rename, all) => { root.import-resolve-conflict(rename, all); }
+            summary-back => { root.import-summary-back(); }
+            summary-open-folder => { root.import-summary-open-folder(); }
+        }
+
+        viewer-area := Rectangle {
+            visible: root.viewer-open && !root.settings-open;
+            x: 0px;
+            y: 48px;
+            width: parent.width - (root.info-open ? 300px : 0px);
+            height: parent.height - (root.viewer-from-import ? 48px : 124px);
+            // Keep focus targets alive when crossing between photos and videos.
+            photo-viewer := ViewerPage {
+                min-width: 0px; min-height: 0px; preferred-width: 0px; preferred-height: 0px;
+                max-width: 100000px; max-height: 100000px;
+                horizontal-stretch: 1; vertical-stretch: 1;
+                visible: root.viewer-open && !root.is-video;
+                rotation: root.rotation;
+                photo: root.photo; photo-width: root.photo-width; photo-height: root.photo-height;
+                photo-original-width: root.photo-original-width;
+                photo-title: root.photo-title; position: root.photo-position;
+                status: root.photo-status; error: root.photo-error;
+                loading: root.photo-loading; full-quality <=> root.full-quality;
+                can-previous: root.can-previous; can-next: root.can-next;
+                revision: root.photo-revision;
+                close => { root.close-photo(); }
+                escape => { root.viewer-escape(); }
+                toggle-fullscreen => { root.toggle-fullscreen(); }
+                jump(last) => { if !root.viewer-from-import { root.jump-item(last); } }
+                navigate(delta) => { if !root.viewer-from-import { root.navigate(delta); } }
+                set-full-quality(enabled) => { root.set-full-quality(enabled); }
+            }
+            video-viewer := VideoPage {
+                min-width: 0px; min-height: 0px; preferred-width: 0px; preferred-height: 0px;
+                max-width: 100000px; max-height: 100000px;
+                horizontal-stretch: 1; vertical-stretch: 1;
+                visible: root.viewer-open && root.is-video;
+                texture: root.video-texture;
+                viewport-resized(w, h) => { root.video-texture-width = w; root.video-texture-height = h; }
+                media-title: root.photo-title; position: root.photo-position;
+                can-previous: root.can-previous; can-next: root.can-next; revision: root.photo-revision;
+                loading: root.video-loading; error: root.video-error;
+                paused: root.video-paused; ended: root.video-ended;
+                elapsed <=> root.video-position; duration: root.video-duration;
+                volume <=> root.video-volume; muted: root.video-muted;
+                close => { root.close-photo(); }
+                escape => { root.viewer-escape(); }
+                toggle-fullscreen => { root.toggle-fullscreen(); }
+                jump(last) => { if !root.viewer-from-import { root.jump-item(last); } }
+                navigate(delta) => { if !root.viewer-from-import { root.navigate(delta); } }
+                pause(value) => { root.video-pause(value); }
+                frame-step(forward) => { root.video-frame-step(forward); }
+                seek(value) => { root.video-seek(value); }
+                set-volume(value) => { root.video-set-volume(value); }
+                mute(value) => { root.video-mute(value); }
+            }
+        }
+
+        if root.viewer-open && !root.settings-open: ViewerHeader {
+            x: 0px; y: 0px;
+            width: parent.width;
+            from-import: root.viewer-from-import;
+            settings => { root.open-settings(); }
+            title: root.photo-title; position: root.photo-position; kind: root.media-kind;
+            inspector: root.info-open; slideshow: root.slideshow; seconds <=> root.slide-seconds; progress: root.slide-progress;
+            can-previous: root.can-previous; can-next: root.can-next;
+            close => { root.close-photo(); }
+            undo => { root.action("undo"); root.focus-viewer(); }
+            toggle-slideshow => { root.slideshow = !root.slideshow; root.focus-viewer(); }
+            navigate(delta) => { root.navigate(delta); }
+            fullscreen => { root.toggle-fullscreen(); root.focus-viewer(); }
+            toggle-inspector => { root.info-open = !root.info-open; root.focus-viewer(); }
+        }
+
+        if root.viewer-open && root.info-open && !root.settings-open: InfoPanel {
+            x: viewer-area.width;
+            y: 48px;
+            width: parent.width - self.x;
+            height: parent.height - (root.viewer-from-import ? 48px : 124px);
+            is-macos: root.is-macos;
+            from-import: root.viewer-from-import;
+            edits-enabled: !root.edit-busy;
+            details: root.details; rating: root.rating; rejected: root.rejected; video: root.is-video; paired: root.has-pair;
+            action(name) => { root.action(name); if root.viewer-open { root.focus-viewer(); } }
+            set-rating(value) => { root.set-rating(value); root.focus-viewer(); }
+        }
+
+        if root.viewer-open && !root.viewer-from-import && !root.settings-open: Filmstrip {
+            x: 0px; y: parent.height - 76px; height: 76px; width: parent.width;
+            entries: root.filmstrip; selected: root.library-selection;
+            open(index) => { root.open-photo(index); }
+        }
+
+        if root.viewer-open && !root.settings-open && root.action-status != "": Toast {
+            x: (viewer-area.width - self.width) / 2;
+            y: parent.height - (root.viewer-from-import ? 90px : 166px);
+            max-width: viewer-area.width - 32px;
+            message: root.action-status;
+            dismiss => { root.action-status = ""; }
+        }
+
+        if !root.settings-open && root.update-notice != "": Toast {
+            x: (parent.width - self.width) / 2; y: 52px; max-width: parent.width - 32px;
+            message: root.update-notice;
+            dismiss => { root.dismiss-update-notice(); }
+        }
+
+        if root.settings-open: SettingsPage {
+            update-development: root.update-development;
+            update-supported: root.update-supported;
+            update-busy: root.update-busy;
+            update-error: root.update-error;
+            update-status: root.update-status;
+            update-latest: root.update-latest;
+            update-installable: root.update-installable;
+            update-installed: root.update-installed;
+            update-url: root.update-url;
+            auto-update-check: root.auto-update-check;
+            check-app-update => { root.check-app-update(); }
+            install-app-update => { root.install-app-update(); }
+            change-auto-update-check(value) => { root.change-auto-update-check(value); }
+            open-update-release(url) => { root.open-update-release(url); }
+
+            x: 0px; y: 0px; width: parent.width; height: parent.height;
+            write-metadata: root.write-metadata;
+            use-exiv2-default: root.use-exiv2-default;
+            exif-decoder-cli-override: root.exif-decoder-cli-override;
+            metadata-status: root.metadata-settings-status;
+            scan-by-extension: root.scan-by-extension;
+            scan-filter-cli-override: root.scan-filter-cli-override;
+            scan-filter-status: root.scan-filter-settings-status;
+            enabled: !root.edit-busy && !root.busy;
+            status: root.settings-status;
+            app-version: root.app-version;
+            return-to-viewer: root.viewer-open;
+            return-label: root.viewer-open ? "Viewer"
+                : root.active-page == 0 ? "Home"
+                : root.active-page == 1 ? "Library"
+                : "Import";
+            import-supported: root.import-supported;
+            show-hidden-iphone-gallery: root.show-hidden-iphone-gallery;
+            change-mode(value) => { root.change-metadata-mode(value); }
+            change-exiv2-default(value) => { root.change-exiv2-default(value); }
+            change-scan-filter(value) => { root.change-scan-filter(value); }
+            change-show-hidden-gallery(value) => { root.change-show-hidden-gallery(value); }
+            close => { root.close-settings(); }
+        }
+    }
+}

@@ -1,0 +1,155 @@
+import { ToolButton } from "../../components/tool-button.slint";
+import { Icons } from "../../icons.slint";
+import { Theme } from "../../theme.slint";
+
+export component UndoOrganizeModal inherits Rectangle {
+    in property <bool> is-copy: false;
+    in property <int> file-count: 0;
+    in property <string> destination;
+    in property <string> detail;
+
+    callback confirm();
+    callback cancel();
+
+    width: 100%;
+    height: 100%;
+    forward-focus: modal-focus;
+
+    public function focus-content() {
+        modal-focus.focus();
+    }
+
+    modal-focus := FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.cancel();
+                return accept;
+            }
+            return reject;
+        }
+
+        // Dimmed backdrop
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: #00000088;
+            TouchArea {
+                clicked => { root.cancel(); }
+            }
+        }
+
+        // Centered confirmation card
+        Rectangle {
+            width: min(460px, root.width - 36px);
+            height: undo-body.preferred-height;
+            x: (root.width - self.width) / 2;
+            y: (root.height - self.height) / 2;
+            background: Theme.surface;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.control-border;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000080;
+            drop-shadow-offset-y: 8px;
+
+            TouchArea { }
+
+            undo-body := VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: LayoutAlignment.start;
+
+                    Rectangle {
+                        width: 22px;
+                        height: 22px;
+                        Image {
+                            width: 18px;
+                            height: 18px;
+                            x: 2px;
+                            y: 2px;
+                            source: root.is-copy ? Icons.warning : Icons.undo;
+                            colorize: root.is-copy ? Theme.danger : Theme.accent;
+                            image-fit: contain;
+                        }
+                    }
+
+                    Text {
+                        min-width: 0px;
+                        horizontal-stretch: 1;
+                        text: root.is-copy ? "Undo batch copy?" : "Undo batch move?";
+                        color: Theme.foreground;
+                        font-size: 16px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                Text {
+                    text: root.is-copy
+                        ? "This will remove " + root.file-count
+                            + (root.file-count == 1 ? " unmodified copied file" : " unmodified copied files")
+                            + " from the destination folder. Original files will stay untouched, and any copies modified since will be skipped."
+                        : "This will move " + root.file-count
+                            + (root.file-count == 1 ? " file" : " files")
+                            + " back to their original folders. Existing files at those paths will never be overwritten.";
+                    color: Theme.secondary;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+
+                if root.destination != "" || root.detail != "": Rectangle {
+                    background: Theme.raised;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    height: undo-meta.preferred-height;
+
+                    undo-meta := VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-top: 10px;
+                        padding-bottom: 10px;
+                        spacing: 4px;
+
+                        if root.detail != "": Text {
+                            text: root.detail;
+                            color: Theme.foreground;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        if root.destination != "": Text {
+                            text: root.destination;
+                            color: Theme.muted;
+                            font-size: 11px;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle { horizontal-stretch: 1; }
+                    ToolButton {
+                        text: "Cancel";
+                        chip: true;
+                        clicked => { root.cancel(); }
+                    }
+                    ToolButton {
+                        text: root.is-copy ? "Undo copy" : "Undo move";
+                        icon: Icons.undo;
+                        primary: !root.is-copy;
+                        danger: root.is-copy;
+                        chip: true;
+                        clicked => { root.confirm(); }
+                    }
+                }
+            }
+        }
+    }
+}
