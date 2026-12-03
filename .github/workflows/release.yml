@@ -265,7 +265,7 @@ jobs:
         env:
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
-        run: brew install mpv libarchive libraw libheif jpeg-turbo libimobiledevice pkg-config ffmpeg dylibbundler
+        run: brew install mpv libarchive libraw libheif jpeg-turbo jpeg-xl libimobiledevice pkg-config ffmpeg dylibbundler
 
       - name: Configure Homebrew library path
         run: |

@@ -1,0 +1,56 @@
+import "../assets/fonts/Inter.ttf";
+import { ConvertPage } from "../pages/convert/convert-page.slint";
+import { Theme } from "../theme.slint";
+
+export component ConvertPreview inherits Window {
+    default-font-family: "Inter";
+    title: "Convert & Compress Preview";
+    width: 1200px;
+    height: 760px;
+    background: Theme.background;
+
+    ConvertPage {
+        phase: 1;
+        photo-count: 14;
+        video-count: 3;
+        media-tab: 0;
+        include-photos: true;
+        include-videos: true;
+        preset-labels: [
+            "Balanced WebP (Photo)",
+            "Compact AVIF (Photo)",
+            "Archival JPEG XL (Photo)",
+            "★ Web Archive (All)",
+        ];
+        preset-index: 0;
+        preset-deletable: false;
+        photo-format: 1;
+        photo-quality: 82;
+        photo-speed: 1;
+        has-pairs: true;
+        pair-mode: 0;
+        output-mode: 0;
+        destination: "/Users/alex/Pictures/Converted";
+        recent-destinations: [
+            { path: "/Users/alex/Pictures/Converted", label: "Converted" },
+            { path: "/Users/alex/Desktop/Web", label: "Web" },
+        ];
+        preserve-metadata: true;
+        skip-if-larger: true;
+        actionable-count: 17;
+        plan-summary: "17 files · 412.6 MB";
+        orig-image: @image-url("fixtures/folder-thumbnail.svg");
+        orig-width: 600;
+        orig-height: 400;
+        conv-image: @image-url("fixtures/folder-thumbnail.svg");
+        conv-width: 600;
+        conv-height: 400;
+        orig-label: "Original · JPEG · 4000×3000 · 5.4 MB";
+        conv-label: "WebP · 4000×3000 · 1.1 MB · −79.6% (4.3 MB saved)";
+        sample-title: "IMG_4821.JPG";
+        sample-position: "1 / 14";
+        can-prev-sample: false;
+        can-next-sample: true;
+        compare-note: "Encoded in 142 ms";
+    }
+}

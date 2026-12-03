@@ -6,7 +6,7 @@ pub fn key(path: &Path) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()))
 }
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Edit {
     pub added_at: Option<i64>,
     pub rating: i32,

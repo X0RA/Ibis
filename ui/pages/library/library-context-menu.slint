@@ -78,6 +78,7 @@ export component LibraryContextMenu inherits PopupWindow {
     callback context-rate(string, int);
     callback context-toggle-reject(string);
     callback context-rotate(string);
+    callback context-convert(string);
     callback context-action(string, string);
     callback filter-by-dimensions(string);
     callback filter-by-camera(string);
@@ -88,7 +89,7 @@ export component LibraryContextMenu inherits PopupWindow {
     forward-focus: ctx-focus;
 
     function slot-enabled(slot: int) -> bool {
-        if slot == 0 || slot == 6 || slot == 7 || slot == 8 { return true; }
+        if slot == 0 || slot == 6 || slot == 7 || slot == 8 || slot == 9 { return true; }
         if slot == 1 || slot == 2 { return !root.edit-busy; }
         if slot == 3 { return root.item.dimensions-label != ""; }
         if slot == 4 { return root.item.camera-label != ""; }
@@ -97,12 +98,12 @@ export component LibraryContextMenu inherits PopupWindow {
     }
 
     function step-cursor(delta: int) {
-        let s1 = mod(root.cursor + delta + 9, 9);
-        let s2 = root.slot-enabled(s1) ? s1 : mod(s1 + delta + 9, 9);
-        let s3 = root.slot-enabled(s2) ? s2 : mod(s2 + delta + 9, 9);
-        let s4 = root.slot-enabled(s3) ? s3 : mod(s3 + delta + 9, 9);
-        let s5 = root.slot-enabled(s4) ? s4 : mod(s4 + delta + 9, 9);
-        let s6 = root.slot-enabled(s5) ? s5 : mod(s5 + delta + 9, 9);
+        let s1 = mod(root.cursor + delta + 10, 10);
+        let s2 = root.slot-enabled(s1) ? s1 : mod(s1 + delta + 10, 10);
+        let s3 = root.slot-enabled(s2) ? s2 : mod(s2 + delta + 10, 10);
+        let s4 = root.slot-enabled(s3) ? s3 : mod(s3 + delta + 10, 10);
+        let s5 = root.slot-enabled(s4) ? s4 : mod(s4 + delta + 10, 10);
+        let s6 = root.slot-enabled(s5) ? s5 : mod(s5 + delta + 10, 10);
         root.cursor = root.slot-enabled(s6) ? s6 : 0;
     }
 
@@ -117,9 +118,10 @@ export component LibraryContextMenu inherits PopupWindow {
         if slot == 3 { root.filter-by-dimensions(p); return; }
         if slot == 4 { root.filter-by-camera(p); return; }
         if slot == 5 { root.filter-by-format(p); return; }
-        if slot == 6 { root.context-action("reveal", p); root.dismissed(); return; }
-        if slot == 7 { root.context-action("copy-path", p); root.dismissed(); return; }
-        if slot == 8 { root.context-action("trash", p); root.dismissed(); return; }
+        if slot == 6 { root.context-convert(p); return; }
+        if slot == 7 { root.context-action("reveal", p); root.dismissed(); return; }
+        if slot == 8 { root.context-action("copy-path", p); root.dismissed(); return; }
+        if slot == 9 { root.context-action("trash", p); root.dismissed(); return; }
     }
 
     Rectangle {
@@ -267,18 +269,25 @@ export component LibraryContextMenu inherits PopupWindow {
 
             ContextMenuDivider { }
             ContextMenuRow {
-                text: root.is-macos ? "Reveal in Finder" : "Show in Folder";
-                icon: Icons.reveal;
+                text: "Convert / Compress…";
+                icon: Icons.layers;
                 focused: root.cursor == 6;
                 hovered => { root.cursor = 6; }
                 clicked => { root.activate-slot(6); }
             }
             ContextMenuRow {
-                text: "Copy File Path";
-                icon: Icons.copy;
+                text: root.is-macos ? "Reveal in Finder" : "Show in Folder";
+                icon: Icons.reveal;
                 focused: root.cursor == 7;
                 hovered => { root.cursor = 7; }
                 clicked => { root.activate-slot(7); }
+            }
+            ContextMenuRow {
+                text: "Copy File Path";
+                icon: Icons.copy;
+                focused: root.cursor == 8;
+                hovered => { root.cursor = 8; }
+                clicked => { root.activate-slot(8); }
             }
 
             ContextMenuDivider { }
@@ -287,9 +296,9 @@ export component LibraryContextMenu inherits PopupWindow {
                 icon: Icons.trash;
                 shortcut: "⌫";
                 danger: true;
-                focused: root.cursor == 8;
-                hovered => { root.cursor = 8; }
-                clicked => { root.activate-slot(8); }
+                focused: root.cursor == 9;
+                hovered => { root.cursor = 9; }
+                clicked => { root.activate-slot(9); }
             }
         }
     }

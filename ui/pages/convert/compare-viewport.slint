@@ -1,0 +1,623 @@
+import { Slider, Spinner } from "std-widgets.slint";
+import { ToolButton, Separator } from "../../components/tool-button.slint";
+import { SegmentedControl } from "../../components/segmented-control.slint";
+import { Icons } from "../../icons.slint";
+import { Theme } from "../../theme.slint";
+
+export component CompareViewport inherits Rectangle {
+    in property <image> orig-image;
+    in property <float> orig-width;
+    in property <float> orig-height;
+    in property <image> conv-image;
+    in property <float> conv-width;
+    in property <float> conv-height;
+
+    in property <string> orig-label;
+    in property <string> conv-label;
+    in property <string> sample-title;
+    in property <string> sample-position;
+    in property <bool> can-prev-sample: false;
+    in property <bool> can-next-sample: false;
+
+    in property <bool> is-video: false;
+    in property <bool> loading: false;
+    in property <bool> stale: false;
+    in property <string> status-note;
+    in property <string> error;
+    in property <int> revision: 0;
+
+    in property <float> video-duration: 0;
+    in-out property <float> clip-start: 0;
+    in-out property <int> clip-length-index: 1;
+    in-out property <float> inspect-offset: 0;
+    in property <bool> clip-ready: false;
+    in property <string> video-projection;
+
+    callback prev-sample();
+    callback next-sample();
+    callback run-test();
+    callback clip-changed();
+    callback inspect-frame-changed(float);
+    callback play-clip();
+
+    private property <length> pixel: 1phx;
+    private property <bool> fit: true;
+    private property <float> zoom: 1.0;
+    private property <float> norm-x: 0.5;
+    private property <float> norm-y: 0.5;
+    private property <float> drag-norm-x: 0.5;
+    private property <float> drag-norm-y: 0.5;
+    private property <bool> ab-mode: false;
+    private property <bool> holding-orig: false;
+
+    private property <float> clip-len-secs: root.clip-length-index == 0 ? 3.0 : root.clip-length-index == 1 ? 5.0 : 10.0;
+    private property <length> active-pane-w: root.ab-mode ? stage.width : max(1px, (stage.width - 1px) / 2);
+    private property <length> active-pane-h: max(1px, stage.height);
+
+    private property <float> fit-scale: root.orig-width > 0 && root.orig-height > 0
+        ? min(
+            4.0,
+            min(
+                (root.active-pane-w / root.pixel) / root.orig-width,
+                (root.active-pane-h / root.pixel) / root.orig-height
+            )
+        )
+        : 1.0;
+    private property <float> scale: root.fit ? root.fit-scale : root.zoom;
+    private property <length> disp-w: max(1px, root.orig-width * root.scale * root.pixel);
+    private property <length> disp-h: max(1px, root.orig-height * root.scale * root.pixel);
+
+    private property <length> img-x: root.disp-w <= root.active-pane-w
+        ? (root.active-pane-w - root.disp-w) / 2
+        : clamp(root.active-pane-w / 2 - root.norm-x * root.disp-w, root.active-pane-w - root.disp-w, 0px);
+    private property <length> img-y: root.disp-h <= root.active-pane-h
+        ? (root.active-pane-h - root.disp-h) / 2
+        : clamp(root.active-pane-h / 2 - root.norm-y * root.disp-h, root.active-pane-h - root.disp-h, 0px);
+
+    function reset-view() {
+        root.fit = true;
+        root.norm-x = 0.5;
+        root.norm-y = 0.5;
+    }
+
+    function set-zoom(target: float) {
+        root.zoom = clamp(target, 0.05, 16.0);
+        root.fit = false;
+    }
+
+    function zoom-at(factor: float, mx: length, my: length, pw: length, ph: length) {
+        if root.orig-width <= 0 || root.orig-height <= 0 { return; }
+        let nx = clamp((mx - root.img-x) / root.disp-w, 0.0, 1.0);
+        let ny = clamp((my - root.img-y) / root.disp-h, 0.0, 1.0);
+        let next = clamp(root.scale * factor, 0.05, 16.0);
+        let next-w = max(1px, root.orig-width * next * root.pixel);
+        let next-h = max(1px, root.orig-height * next * root.pixel);
+        root.zoom = next;
+        root.fit = false;
+        root.norm-x = clamp(nx + (pw / 2 - mx) / next-w, 0.0, 1.0);
+        root.norm-y = clamp(ny + (ph / 2 - my) / next-h, 0.0, 1.0);
+    }
+
+    function begin-drag(pw: length, ph: length) {
+        root.drag-norm-x = clamp((pw / 2 - root.img-x) / root.disp-w, 0.0, 1.0);
+        root.drag-norm-y = clamp((ph / 2 - root.img-y) / root.disp-h, 0.0, 1.0);
+    }
+
+    function drag-move(dx: length, dy: length) {
+        root.norm-x = clamp(root.drag-norm-x - dx / root.disp-w, 0.0, 1.0);
+        root.norm-y = clamp(root.drag-norm-y - dy / root.disp-h, 0.0, 1.0);
+    }
+
+    function format-sec(s: float) -> string {
+        let secs = max(0, floor(s));
+        return floor(secs / 60) + ":" + (mod(secs, 60) < 10 ? "0" : "") + mod(secs, 60);
+    }
+
+    changed revision => { root.reset-view(); }
+
+    background: Theme.canvas;
+    forward-focus: keys;
+
+    public function focus-content() { keys.focus(); }
+
+    keys := FocusScope {
+        width: 100%;
+        height: 100%;
+
+        key-pressed(event) => {
+            if event.text == "+" || event.text == "=" { root.set-zoom(root.scale * 1.25); return accept; }
+            if event.text == "-" { root.set-zoom(root.scale * 0.8); return accept; }
+            if event.text == "0" { root.reset-view(); return accept; }
+            if event.text == "1" { root.set-zoom(1.0); return accept; }
+            if event.text == "2" { root.set-zoom(2.0); return accept; }
+            if event.text == "4" { root.set-zoom(4.0); return accept; }
+            if event.text == " " && root.ab-mode { root.holding-orig = true; return accept; }
+            return reject;
+        }
+        key-released(event) => {
+            if event.text == " " { root.holding-orig = false; return accept; }
+            return reject;
+        }
+
+        VerticalLayout {
+            width: 100%;
+            height: 100%;
+            spacing: 0px;
+
+            // Sample header bar
+            Rectangle {
+                height: 38px;
+                background: Theme.toolbar;
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    alignment: stretch;
+
+                    ToolButton {
+                        icon: Icons.left;
+                        icon-only: true;
+                        label: "Previous sample";
+                        enabled: root.can-prev-sample;
+                        clicked => { root.prev-sample(); }
+                    }
+                    ToolButton {
+                        icon: Icons.right;
+                        icon-only: true;
+                        label: "Next sample";
+                        enabled: root.can-next-sample;
+                        clicked => { root.next-sample(); }
+                    }
+                    Text {
+                        text: root.sample-title;
+                        color: Theme.foreground;
+                        font-size: 12px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                        min-width: 60px;
+                    }
+                    if root.sample-position != "": Text {
+                        text: root.sample-position;
+                        color: Theme.muted;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+                    SegmentedControl {
+                        options: ["Side by Side", "A / B"];
+                        current-index: root.ab-mode ? 1 : 0;
+                        selected(idx) => {
+                            root.ab-mode = idx == 1;
+                            root.holding-orig = false;
+                        }
+                    }
+                }
+                Rectangle {
+                    y: parent.height - 1px;
+                    width: parent.width;
+                    height: 1px;
+                    background: Theme.border;
+                }
+            }
+
+            // Linked Side-by-Side / A-B Stage
+            stage := Rectangle {
+                vertical-stretch: 1;
+                min-height: 120px;
+                background: Theme.canvas;
+                clip: true;
+
+                // Side-by-Side mode
+                if !root.ab-mode: HorizontalLayout {
+                    width: 100%;
+                    height: 100%;
+                    spacing: 0px;
+
+                    left-pane := Rectangle {
+                        horizontal-stretch: 1;
+                        clip: true;
+                        background: Theme.canvas;
+
+                        Image {
+                            source: root.orig-image;
+                            x: root.img-x;
+                            y: root.img-y;
+                            width: root.disp-w;
+                            height: root.disp-h;
+                            image-fit: fill;
+                            image-rendering: root.scale >= 2.0 ? pixelated : smooth;
+                        }
+
+                        TouchArea {
+                            mouse-cursor: root.fit ? default : grab;
+                            pointer-event(event) => {
+                                if event.kind == PointerEventKind.down {
+                                    keys.focus();
+                                    if !root.fit {
+                                        root.begin-drag(left-pane.width, left-pane.height);
+                                    }
+                                }
+                            }
+                            moved => {
+                                if self.pressed && !root.fit {
+                                    root.drag-move(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
+                                }
+                            }
+                            scroll-event(event) => {
+                                if event.delta-y > 0px {
+                                    root.zoom-at(1.18, self.mouse-x, self.mouse-y, left-pane.width, left-pane.height);
+                                } else if event.delta-y < 0px {
+                                    root.zoom-at(1 / 1.18, self.mouse-x, self.mouse-y, left-pane.width, left-pane.height);
+                                }
+                                return accept;
+                            }
+                            double-clicked => {
+                                if root.fit {
+                                    root.zoom-at(1.0 / max(0.05, root.scale), self.mouse-x, self.mouse-y, left-pane.width, left-pane.height);
+                                } else {
+                                    root.reset-view();
+                                }
+                            }
+                        }
+
+                        // Original badge
+                        Rectangle {
+                            x: 10px;
+                            y: 10px;
+                            width: min(parent.width - 20px, orig-pill.preferred-width + 18px);
+                            height: 24px;
+                            border-radius: 6px;
+                            background: #101216e0;
+                            border-width: 1px;
+                            border-color: Theme.control-border;
+                            orig-pill := Text {
+                                x: 9px;
+                                width: parent.width - 18px;
+                                height: parent.height;
+                                text: root.orig-label != "" ? root.orig-label : "Original";
+                                color: Theme.foreground;
+                                font-size: 11px;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    // Center divider
+                    Rectangle {
+                        width: 1px;
+                        background: Theme.control-border;
+                    }
+
+                    right-pane := Rectangle {
+                        horizontal-stretch: 1;
+                        clip: true;
+                        background: Theme.canvas;
+
+                        Image {
+                            source: root.conv-image;
+                            x: root.img-x;
+                            y: root.img-y;
+                            width: root.disp-w;
+                            height: root.disp-h;
+                            image-fit: fill;
+                            image-rendering: root.scale >= 2.0 ? pixelated : smooth;
+                        }
+
+                        TouchArea {
+                            mouse-cursor: root.fit ? default : grab;
+                            pointer-event(event) => {
+                                if event.kind == PointerEventKind.down {
+                                    keys.focus();
+                                    if !root.fit {
+                                        root.begin-drag(right-pane.width, right-pane.height);
+                                    }
+                                }
+                            }
+                            moved => {
+                                if self.pressed && !root.fit {
+                                    root.drag-move(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
+                                }
+                            }
+                            scroll-event(event) => {
+                                if event.delta-y > 0px {
+                                    root.zoom-at(1.18, self.mouse-x, self.mouse-y, right-pane.width, right-pane.height);
+                                } else if event.delta-y < 0px {
+                                    root.zoom-at(1 / 1.18, self.mouse-x, self.mouse-y, right-pane.width, right-pane.height);
+                                }
+                                return accept;
+                            }
+                            double-clicked => {
+                                if root.fit {
+                                    root.zoom-at(1.0 / max(0.05, root.scale), self.mouse-x, self.mouse-y, right-pane.width, right-pane.height);
+                                } else {
+                                    root.reset-view();
+                                }
+                            }
+                        }
+
+                        // Converted badge
+                        Rectangle {
+                            x: 10px;
+                            y: 10px;
+                            width: min(parent.width - 20px, conv-pill.preferred-width + 18px);
+                            height: 24px;
+                            border-radius: 6px;
+                            background: root.stale ? #2a2114e8 : #101216e0;
+                            border-width: 1px;
+                            border-color: root.stale ? #7a5c2a : Theme.selected-border;
+                            conv-pill := Text {
+                                x: 9px;
+                                width: parent.width - 18px;
+                                height: parent.height;
+                                text: root.conv-label != "" ? root.conv-label : "Converted";
+                                color: root.stale ? #f6cb82 : #9ac9ff;
+                                font-size: 11px;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+
+                // Single A/B toggle mode (hold Space or press button to show Original)
+                if root.ab-mode: ab-pane := Rectangle {
+                    width: 100%;
+                    height: 100%;
+                    clip: true;
+                    background: Theme.canvas;
+
+                    Image {
+                        source: root.holding-orig ? root.orig-image : root.conv-image;
+                        x: root.img-x;
+                        y: root.img-y;
+                        width: root.disp-w;
+                        height: root.disp-h;
+                        image-fit: fill;
+                        image-rendering: root.scale >= 2.0 ? pixelated : smooth;
+                    }
+
+                    TouchArea {
+                        mouse-cursor: root.fit ? default : grab;
+                        pointer-event(event) => {
+                            if event.kind == PointerEventKind.down {
+                                keys.focus();
+                                if !root.fit {
+                                    root.begin-drag(ab-pane.width, ab-pane.height);
+                                }
+                            }
+                        }
+                        moved => {
+                            if self.pressed && !root.fit {
+                                root.drag-move(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
+                            }
+                        }
+                        scroll-event(event) => {
+                            if event.delta-y > 0px {
+                                root.zoom-at(1.18, self.mouse-x, self.mouse-y, ab-pane.width, ab-pane.height);
+                            } else if event.delta-y < 0px {
+                                root.zoom-at(1 / 1.18, self.mouse-x, self.mouse-y, ab-pane.width, ab-pane.height);
+                            }
+                            return accept;
+                        }
+                        double-clicked => {
+                            if root.fit {
+                                root.zoom-at(1.0 / max(0.05, root.scale), self.mouse-x, self.mouse-y, ab-pane.width, ab-pane.height);
+                            } else {
+                                root.reset-view();
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        x: 10px;
+                        y: 10px;
+                        width: min(parent.width - 20px, ab-pill.preferred-width + 20px);
+                        height: 24px;
+                        border-radius: 6px;
+                        background: #101216e0;
+                        border-width: 1px;
+                        border-color: root.holding-orig ? Theme.control-border : Theme.selected-border;
+                        ab-pill := Text {
+                            x: 10px;
+                            width: parent.width - 20px;
+                            height: parent.height;
+                            text: (root.holding-orig ? "[Hold Space: Original] " + root.orig-label : "[Hold Space for Original] " + root.conv-label);
+                            color: root.holding-orig ? Theme.foreground : #9ac9ff;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                // Loading pill
+                if root.loading: Rectangle {
+                    x: (parent.width - self.width) / 2;
+                    y: 44px;
+                    width: min(parent.width - 32px, load-row.preferred-width + 20px);
+                    height: 30px;
+                    border-radius: 8px;
+                    background: #15181ef0;
+                    border-width: 1px;
+                    border-color: Theme.control-border;
+                    load-row := HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 8px;
+                        alignment: center;
+                        Spinner { width: 14px; height: 14px; indeterminate: true; }
+                        Text {
+                            text: root.status-note != "" ? root.status-note : "Encoding preview…";
+                            color: Theme.secondary;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                // Error banner
+                if root.error != "": Rectangle {
+                    x: 16px;
+                    y: parent.height - self.height - 58px;
+                    width: parent.width - 32px;
+                    height: 44px;
+                    border-radius: 8px;
+                    background: #2c1518f0;
+                    border-width: 1px;
+                    border-color: #6b2b33;
+                    Text {
+                        x: 12px;
+                        width: parent.width - 24px;
+                        height: parent.height;
+                        text: root.error;
+                        color: Theme.danger;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+                }
+
+                // Floating zoom toolbar
+                Rectangle {
+                    width: min(parent.width - 16px, zoom-bar.preferred-width + 8px);
+                    height: 36px;
+                    x: (parent.width - self.width) / 2;
+                    y: parent.height - self.height - 12px;
+                    border-radius: 9px;
+                    background: #16181deb;
+                    border-width: 1px;
+                    border-color: Theme.control-border;
+
+                    zoom-bar := HorizontalLayout {
+                        padding: 4px;
+                        spacing: 2px;
+                        ToolButton { text: "Fit"; active: root.fit; clicked => { root.reset-view(); keys.focus(); } }
+                        ToolButton { text: "100%"; active: !root.fit && abs(root.scale - 1.0) < 0.02; clicked => { root.set-zoom(1.0); keys.focus(); } }
+                        ToolButton { text: "200%"; active: !root.fit && abs(root.scale - 2.0) < 0.02; clicked => { root.set-zoom(2.0); keys.focus(); } }
+                        ToolButton { text: "400%"; active: !root.fit && abs(root.scale - 4.0) < 0.02; clicked => { root.set-zoom(4.0); keys.focus(); } }
+                        Separator { }
+                        ToolButton { icon: Icons.minus; icon-only: true; label: "Zoom out"; clicked => { root.set-zoom(root.scale * 0.8); keys.focus(); } }
+                        Text {
+                            width: 44px;
+                            text: round(root.scale * 100) + "%";
+                            color: Theme.secondary;
+                            font-size: 11px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        ToolButton { icon: Icons.plus; icon-only: true; label: "Zoom in"; clicked => { root.set-zoom(root.scale * 1.25); keys.focus(); } }
+                    }
+                }
+            }
+
+            // Video test-clip controls bar (shown only when inspecting a video)
+            if root.is-video: Rectangle {
+                height: root.video-projection != "" ? 86px : 64px;
+                background: Theme.toolbar;
+
+                Rectangle { y: 0px; width: parent.width; height: 1px; background: Theme.border; }
+
+                VerticalLayout {
+                    padding: 8px;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 4px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        height: 28px;
+
+                        Text { text: "Clip start"; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
+                        Slider {
+                            minimum: 0;
+                            maximum: max(1, root.video-duration - root.clip-len-secs);
+                            value <=> root.clip-start;
+                            horizontal-stretch: 1;
+                            min-width: 60px;
+                            changed(v) => { root.clip-changed(); }
+                        }
+                        Text {
+                            width: 36px;
+                            text: root.format-sec(root.clip-start);
+                            color: Theme.secondary;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                        SegmentedControl {
+                            options: ["3s", "5s", "10s"];
+                            current-index <=> root.clip-length-index;
+                            selected(_) => { root.clip-changed(); }
+                        }
+                        ToolButton {
+                            text: root.stale ? "Encode Test Clip" : "Re-test Clip";
+                            primary: root.stale;
+                            chip: true;
+                            enabled: !root.loading;
+                            clicked => { root.run-test(); }
+                        }
+                        if root.clip-ready: ToolButton {
+                            text: "Play clip";
+                            icon: Icons.play;
+                            chip: true;
+                            clicked => { root.play-clip(); }
+                        }
+                    }
+
+                    if root.clip-ready: HorizontalLayout {
+                        spacing: 8px;
+                        height: 20px;
+                        Text { text: "Inspect frame"; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
+                        Slider {
+                            minimum: 0;
+                            maximum: max(0.5, root.clip-len-secs - 0.1);
+                            value <=> root.inspect-offset;
+                            horizontal-stretch: 1;
+                            released(v) => { root.inspect-frame-changed(v); }
+                        }
+                        Text {
+                            width: 44px;
+                            text: "+" + (round(root.inspect-offset * 10) / 10) + "s";
+                            color: Theme.secondary;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    if root.video-projection != "": Text {
+                        text: root.video-projection;
+                        color: #9ac9ff;
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            // Bottom status strip for photos
+            if !root.is-video: Rectangle {
+                height: 28px;
+                background: Theme.toolbar;
+                Rectangle { y: 0px; width: parent.width; height: 1px; background: Theme.border; }
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    Text {
+                        text: root.stale
+                            ? "Settings changed — click Test Convert to update preview"
+                            : (root.status-note != "" ? root.status-note : "Scroll to zoom in lockstep · Drag either side to pan · Double-click for 100%");
+                        color: root.stale ? #f6cb82 : Theme.muted;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+    }
+}

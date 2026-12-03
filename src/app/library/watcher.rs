@@ -1,5 +1,5 @@
 use super::{catalog::Edit, thumbnails};
-use crate::app::{AppWindow, PAGE_LIBRARY, State, file_actions, organize};
+use crate::app::{AppWindow, PAGE_LIBRARY, State, convert, file_actions, organize};
 use crate::media::ImageEntry;
 use notify::Watcher as _;
 use slint::ComponentHandle;
@@ -26,6 +26,7 @@ pub(crate) struct TrashUndoEntry {
 pub(crate) enum UndoAction {
     Trash(Vec<TrashUndoEntry>),
     Organize(organize::OrganizeUndoRecord),
+    Convert(convert::ConvertUndoRecord),
 }
 
 #[derive(Default)]
@@ -89,6 +90,13 @@ impl WatcherSuppressor {
         }
         let is_modify = matches!(event.kind, notify::EventKind::Modify(_));
         event.paths.iter().any(|path| {
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains(crate::media::scan_filter::CONVERT_TEMP_MARKER))
+            {
+                return false;
+            }
             if ignored.iter().any(|root| path.starts_with(root)) {
                 return false;
             }

@@ -4,7 +4,7 @@ This document covers local builds, system dependencies, platform packaging, and 
 
 ## Building from source
 
-Local builds require stable Rust, a C++ compiler, `pkg-config`, LibRaw 0.22+, libjpeg-turbo, libheif 1.17+ (with HEIC/AVIF decoders), libmpv, ExifTool, and FFmpeg (plus GLib/GIO and SQLite development files on Linux).
+Local builds require stable Rust, a C++ compiler, `pkg-config`, LibRaw 0.22+, libjpeg-turbo, libjxl, libheif 1.17+ (with HEIC/AVIF decoders), libmpv, ExifTool, and FFmpeg (plus GLib/GIO and SQLite development files on Linux).
 
 ```sh
 git clone https://github.com/X0RA/Ibis.git
@@ -43,7 +43,7 @@ Linux releases do not bundle shared libraries or external tools. Prebuilt binari
 **Arch Linux:**
 
 ```sh
-sudo pacman -S libraw libheif libjpeg-turbo libde265 dav1d mpv ffmpeg perl-image-exiftool glib2 sqlite
+sudo pacman -S libraw libheif libjpeg-turbo libjxl libde265 dav1d mpv ffmpeg perl-image-exiftool glib2 sqlite
 # Optional, for USB camera / iPhone import:
 sudo pacman -S gvfs gvfs-gphoto2 gvfs-afc libimobiledevice usbmuxd
 # Additional packages for building from source:
@@ -54,7 +54,7 @@ sudo pacman -S base-devel pkgconf
 
 ```sh
 # Runtime packages (enable Universe if needed):
-sudo apt install libmpv2 libheif1 libturbojpeg libheif-plugin-libde265 \
+sudo apt install libmpv2 libheif1 libturbojpeg libjxl0.7 libheif-plugin-libde265 \
   libheif-plugin-aomdec ffmpeg libimage-exiftool-perl libglib2.0-0t64 libsqlite3-0
 # Optional, for USB camera / iPhone import:
 sudo apt install gvfs gvfs-backends usbmuxd
@@ -62,7 +62,7 @@ sudo apt install gvfs gvfs-backends usbmuxd
 sudo apt install build-essential clang cmake pkg-config curl ca-certificates \
   libfontconfig-dev libgl1-mesa-dev libwayland-dev libx11-dev libxcb-shape0-dev \
   libxcb-xfixes0-dev libxcursor-dev libxi-dev libxkbcommon-dev libxrandr-dev \
-  libmpv-dev libheif-dev libturbojpeg0-dev libjpeg-dev liblcms2-dev zlib1g-dev \
+  libmpv-dev libheif-dev libturbojpeg0-dev libjpeg-dev libjxl-dev liblcms2-dev zlib1g-dev \
   libglib2.0-dev libsqlite3-dev
 ```
 
@@ -89,7 +89,7 @@ Build dependencies:
 
 ```sh
 xcode-select --install
-brew install mpv libarchive libraw libheif jpeg-turbo libimobiledevice pkg-config exiftool ffmpeg
+brew install mpv libarchive libraw libheif jpeg-turbo jpeg-xl libimobiledevice pkg-config exiftool ffmpeg
 export PKG_CONFIG_PATH="$(brew --prefix jpeg-turbo)/lib/pkgconfig:$(brew --prefix libarchive)/lib/pkgconfig:$(brew --prefix)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 ```
 

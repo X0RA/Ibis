@@ -1,0 +1,270 @@
+import { CheckBox, ProgressIndicator, ScrollView } from "std-widgets.slint";
+import { ToolButton } from "../../components/tool-button.slint";
+import { Icons } from "../../icons.slint";
+import { Theme } from "../../theme.slint";
+
+export component ConvertOverlays inherits Rectangle {
+    // 0/1 = hidden, 2 = running progress, 3 = conflict, 4 = summary
+    in property <int> phase: 0;
+    in property <bool> delete-confirm-open: false;
+    in property <string> delete-confirm-text;
+
+    // Progress
+    in property <int> run-completed: 0;
+    in property <int> run-total: 0;
+    in property <float> run-progress: 0.0;
+    in property <string> run-current;
+    in property <string> run-detail;
+    in property <string> run-saved;
+
+    // Conflict
+    in property <string> conflict-file-name;
+    in property <string> conflict-target-path;
+    in property <string> conflict-renamed-name;
+    in property <string> conflict-sizes;
+    in property <int> conflict-remaining: 0;
+    in-out property <bool> conflict-remember: false;
+
+    // Summary
+    in property <string> summary-title;
+    in property <string> summary-detail;
+    in property <string> summary-error;
+    in property <bool> summary-can-open-dest: false;
+    in property <[string]> summary-notes;
+
+    callback confirm-delete-start();
+    callback cancel-delete-confirm();
+    callback cancel-run();
+    callback resolve-conflict(bool, bool);
+    callback open-destination();
+    callback finish-summary();
+
+    private property <bool> active: root.delete-confirm-open || root.phase == 2 || root.phase == 3 || root.phase == 4;
+
+    visible: root.active;
+    width: 100%;
+    height: 100%;
+    background: #00000099;
+
+    TouchArea { }
+
+    // Permanent delete confirmation
+    if root.delete-confirm-open: Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: min(460px, parent.width - 32px);
+        height: del-col.preferred-height + 32px;
+        border-radius: 10px;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: #632b32;
+
+        del-col := VerticalLayout {
+            padding: 18px;
+            spacing: 12px;
+            Text {
+                text: "Delete originals permanently?";
+                color: Theme.danger;
+                font-size: 15px;
+                font-weight: 600;
+            }
+            Text {
+                text: root.delete-confirm-text;
+                color: Theme.secondary;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                ToolButton { text: "Cancel"; chip: true; clicked => { root.cancel-delete-confirm(); } }
+                ToolButton {
+                    text: "Convert & Delete Originals";
+                    danger: true;
+                    chip: true;
+                    clicked => { root.confirm-delete-start(); }
+                }
+            }
+        }
+    }
+
+    // Running Progress Overlay
+    if !root.delete-confirm-open && root.phase == 2: Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: min(480px, parent.width - 32px);
+        height: prog-col.preferred-height + 32px;
+        border-radius: 10px;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.control-border;
+
+        prog-col := VerticalLayout {
+            padding: 18px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                Text {
+                    text: "Converting media…";
+                    color: Theme.foreground;
+                    font-size: 15px;
+                    font-weight: 600;
+                    horizontal-stretch: 1;
+                }
+                Text {
+                    text: root.run-completed + " / " + root.run-total;
+                    color: Theme.secondary;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+            }
+
+            ProgressIndicator {
+                height: 6px;
+                progress: root.run-progress;
+            }
+
+            Text {
+                text: root.run-current;
+                color: Theme.foreground;
+                font-size: 12px;
+                overflow: elide;
+            }
+            HorizontalLayout {
+                Text {
+                    text: root.run-detail;
+                    color: Theme.muted;
+                    font-size: 11px;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                if root.run-saved != "": Text {
+                    text: root.run-saved;
+                    color: #9ac9ff;
+                    font-size: 11px;
+                }
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                ToolButton {
+                    text: "Cancel";
+                    danger: true;
+                    chip: true;
+                    clicked => { root.cancel-run(); }
+                }
+            }
+        }
+    }
+
+    // Conflict Prompt
+    if !root.delete-confirm-open && root.phase == 3: Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: min(480px, parent.width - 32px);
+        height: conf-col.preferred-height + 32px;
+        border-radius: 10px;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.control-border;
+
+        conf-col := VerticalLayout {
+            padding: 18px;
+            spacing: 10px;
+
+            Text { text: "File already exists"; color: Theme.foreground; font-size: 15px; font-weight: 600; }
+            Text { text: root.conflict-file-name; color: Theme.accent; font-size: 13px; font-weight: 600; overflow: elide; }
+            Text { text: root.conflict-target-path; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
+            Text { text: root.conflict-sizes; color: Theme.secondary; font-size: 11px; }
+            CheckBox {
+                text: "Apply to remaining conflicts (" + root.conflict-remaining + " left)";
+                checked <=> root.conflict-remember;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                ToolButton {
+                    text: "Cancel batch";
+                    danger: true;
+                    chip: true;
+                    clicked => { root.cancel-run(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                ToolButton {
+                    text: "Skip";
+                    chip: true;
+                    clicked => { root.resolve-conflict(false, root.conflict-remember); }
+                }
+                ToolButton {
+                    text: "Save as " + root.conflict-renamed-name;
+                    primary: true;
+                    chip: true;
+                    clicked => { root.resolve-conflict(true, root.conflict-remember); }
+                }
+            }
+        }
+    }
+
+    // Summary Overlay
+    if !root.delete-confirm-open && root.phase == 4: Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: min(500px, parent.width - 32px);
+        height: min(420px, sum-col.preferred-height + 32px);
+        border-radius: 10px;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.control-border;
+
+        sum-col := VerticalLayout {
+            padding: 18px;
+            spacing: 12px;
+
+            Text { text: root.summary-title; color: Theme.foreground; font-size: 16px; font-weight: 600; }
+            Text { text: root.summary-detail; color: Theme.secondary; font-size: 13px; wrap: word-wrap; }
+            if root.summary-error != "": Text {
+                text: root.summary-error;
+                color: Theme.danger;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            if root.summary-notes.length > 0: Rectangle {
+                height: min(120px, root.summary-notes.length * 20px + 12px);
+                background: Theme.raised;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.border;
+                ScrollView {
+                    width: 100%;
+                    height: 100%;
+                    VerticalLayout {
+                        padding: 6px;
+                        spacing: 3px;
+                        for note in root.summary-notes: Text {
+                            text: "• " + note;
+                            color: Theme.muted;
+                            font-size: 11px;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                if root.summary-can-open-dest: ToolButton {
+                    text: "Reveal destination";
+                    icon: Icons.reveal;
+                    chip: true;
+                    clicked => { root.open-destination(); }
+                }
+                ToolButton {
+                    text: "Done";
+                    primary: true;
+                    chip: true;
+                    clicked => { root.finish-summary(); }
+                }
+            }
+        }
+    }
+}

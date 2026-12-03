@@ -45,7 +45,7 @@ if (Test-Path -LiteralPath $jpegPort) {
         $jpegSpec = 'libjpeg-turbo[turbojpeg]:x64-windows'
     }
 }
-& $vcpkg install 'libraw:x64-windows' $jpegSpec 'libheif[core,libde265,dav1d]:x64-windows' --recurse
+& $vcpkg install 'libraw:x64-windows' $jpegSpec 'libjxl:x64-windows' 'libheif[core,libde265,dav1d]:x64-windows' --recurse
 if ($LASTEXITCODE -ne 0) { throw 'vcpkg dependency installation failed.' }
 $env:VCPKGRS_DYNAMIC = '1'
 $env:VCPKGRS_TRIPLET = 'x64-windows'

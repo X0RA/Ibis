@@ -24,7 +24,7 @@ if [[ ${1:-} == --build ]]; then
         fi
     done
     if command -v pkg-config >/dev/null 2>&1; then
-        for dependency in 'libraw >= 0.22' 'libheif >= 1.17' 'libturbojpeg' 'mpv >= 2.2' 'gio-2.0' 'sqlite3'; do
+        for dependency in 'libraw >= 0.22' 'libheif >= 1.17' 'libturbojpeg' 'libjxl' 'libjxl_threads' 'mpv >= 2.2' 'gio-2.0' 'sqlite3'; do
             if ! pkg-config --exists "$dependency"; then
                 echo "Missing development library: $dependency" >&2
                 missing=1
@@ -47,8 +47,8 @@ fi
 if (( missing )); then
     cat >&2 <<'HELP'
 Install system dependencies before running ibis (see packaging/README.md).
-Arch: sudo pacman -S libraw libheif libjpeg-turbo libde265 dav1d mpv ffmpeg perl-image-exiftool glib2 sqlite
-Ubuntu 24.04: sudo apt install libmpv2 libheif1 libturbojpeg libheif-plugin-libde265 libheif-plugin-aomdec ffmpeg libimage-exiftool-perl libglib2.0-0t64 libsqlite3-0
+Arch: sudo pacman -S libraw libheif libjpeg-turbo libjxl libde265 dav1d mpv ffmpeg perl-image-exiftool glib2 sqlite
+Ubuntu 24.04: sudo apt install libmpv2 libheif1 libturbojpeg libjxl0.7 libheif-plugin-libde265 libheif-plugin-aomdec ffmpeg libimage-exiftool-perl libglib2.0-0t64 libsqlite3-0
 LibRaw 0.22+ is required; Ubuntu 24.04's older LibRaw package is insufficient.
 Release binaries target Ubuntu 24.04 x86_64 or compatible systems. Build locally
 if your distro uses incompatible library SONAMEs. An OpenGL-capable desktop and

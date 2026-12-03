@@ -21,7 +21,7 @@ pub use filter::refresh_filter_options;
 pub use projection::{models, project, selection};
 pub(crate) use scan::start_scan;
 
-use crate::app::{AppWindow, State, duplicates, organize, settings, viewer};
+use crate::app::{AppWindow, State, convert, duplicates, organize, settings, viewer};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -76,6 +76,7 @@ pub(crate) fn install(
     actions::wire_actions(w, &ctx);
     selection::wire_selection(w, &ctx);
     organize::ui::wire(w, &ctx);
+    convert::ui::wire(w, &ctx);
     duplicates::ui::wire(w, &ctx);
 
     watcher::start_runtime(w, state, operation, ctx.suppressor, worker, filter_timer)

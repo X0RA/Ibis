@@ -1,0 +1,661 @@
+import { CheckBox, LineEdit, ScrollView, Slider } from "std-widgets.slint";
+import { Choice } from "../../components/choice.slint";
+import { SegmentedControl } from "../../components/segmented-control.slint";
+import { ToolButton } from "../../components/tool-button.slint";
+import { Icons } from "../../icons.slint";
+import { Theme } from "../../theme.slint";
+import { ConvertRecentFolder } from "convert-types.slint";
+
+component SectionLabel inherits Text {
+    color: Theme.muted;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+export component ConvertControls inherits Rectangle {
+    in property <int> photo-count: 0;
+    in property <int> video-count: 0;
+    in-out property <int> media-tab: 0; // 0 = Photos, 1 = Videos
+    in-out property <bool> include-photos: true;
+    in-out property <bool> include-videos: true;
+
+    // Presets
+    in property <[string]> preset-labels;
+    in-out property <int> preset-index: -1;
+    in property <bool> preset-deletable: false;
+    in property <string> preset-status;
+
+    // Photo settings
+    in-out property <int> photo-format: 1; // 0=JPEG, 1=WebP, 2=AVIF, 3=JXL, 4=PNG
+    in-out property <int> photo-quality: 82;
+    in-out property <int> photo-speed: 1;
+    in-out property <bool> photo-lossless: false;
+    in-out property <int> jpeg-subsampling: 0;
+    in-out property <bool> jpeg-progressive: true;
+    in-out property <bool> webp-sharp-yuv: true;
+    in-out property <bool> jxl-lossless-jpeg: true;
+    in-out property <int> resize-mode: 0;
+    in-out property <int> resize-max-edge: 2048;
+    in-out property <int> resize-percent: 50;
+    in-out property <bool> bake-rotation: true;
+
+    // Video settings
+    in-out property <int> video-codec: 0;
+    in-out property <int> video-container: 0;
+    in-out property <int> video-quality: 72;
+    in property <string> video-quality-label: "72 (CRF 22)";
+    in-out property <int> video-speed: 1;
+    in-out property <bool> video-use-hw: false;
+    in property <bool> video-hw-available: false;
+    in property <string> video-hw-label;
+    in property <[string]> video-encoder-options: ["Auto"];
+    in-out property <int> video-encoder-index: 0;
+    in-out property <bool> video-ten-bit: false;
+    in-out property <int> video-res-cap: 0;
+    in-out property <int> video-fps-cap: 0;
+    in-out property <int> video-audio-mode: 0;
+    in-out property <int> video-audio-bitrate: 160;
+
+    // Output & batch options
+    in property <bool> has-pairs: false;
+    in-out property <int> pair-mode: 0; // 0=JPEG only, 1=RAW only, 2=Both
+    in-out property <int> output-mode: 0; // 0=Save to folder, 1=In place Trash, 2=In place Delete
+    in property <string> destination;
+    in property <[ConvertRecentFolder]> recent-destinations;
+    in-out property <bool> preserve-subfolders: false;
+    in-out property <int> collision-policy: 0;
+    in-out property <bool> preserve-metadata: true;
+    in-out property <bool> skip-if-larger: false;
+    in-out property <bool> skip-same-format: false;
+
+    // Plan & compare state
+    in property <int> actionable-count: 0;
+    in property <string> plan-summary;
+    in property <string> plan-warning;
+    in property <bool> compare-stale: false;
+    in property <bool> compare-loading: false;
+
+    callback switch-tab(int);
+    callback config-changed();
+    callback select-preset(int);
+    callback save-preset(string);
+    callback delete-preset();
+    callback choose-destination();
+    callback select-destination(string);
+    callback run-test();
+    callback start();
+
+    private property <bool> advanced-open: false;
+    in-out property <bool> saving-preset: false;
+    private property <string> new-preset-name: "";
+    private property <bool> lossless-active: root.photo-lossless && (root.photo-format == 1 || root.photo-format == 3);
+
+    background: Theme.surface;
+
+    VerticalLayout {
+        width: 100%;
+        height: 100%;
+        spacing: 0px;
+
+        ScrollView {
+            vertical-stretch: 1;
+            horizontal-scrollbar-policy: always-off;
+
+            VerticalLayout {
+                padding: 14px;
+                spacing: 12px;
+                alignment: LayoutAlignment.start;
+
+                // Mixed selection media switcher
+                if root.photo-count > 0 && root.video-count > 0: VerticalLayout {
+                    spacing: 6px;
+                    SectionLabel { text: "MEDIA TYPES IN SELECTION"; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        ToolButton {
+                            text: "Photos (" + root.photo-count + ")";
+                            icon: Icons.photo;
+                            active: root.media-tab == 0;
+                            chip: true;
+                            horizontal-stretch: 1;
+                            clicked => { root.switch-tab(0); }
+                        }
+                        ToolButton {
+                            text: "Videos (" + root.video-count + ")";
+                            icon: Icons.video;
+                            active: root.media-tab == 1;
+                            chip: true;
+                            horizontal-stretch: 1;
+                            clicked => { root.switch-tab(1); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        CheckBox {
+                            text: "Convert photos";
+                            checked <=> root.include-photos;
+                            toggled => { root.config-changed(); }
+                        }
+                        CheckBox {
+                            text: "Convert videos";
+                            checked <=> root.include-videos;
+                            toggled => { root.config-changed(); }
+                        }
+                    }
+                }
+
+                // Presets
+                VerticalLayout {
+                    spacing: 6px;
+                    SectionLabel { text: "PRESET"; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Choice {
+                            model: root.preset-labels;
+                            current-index <=> root.preset-index;
+                            label: "Conversion preset";
+                            flexible: true;
+                            selected(idx) => { root.select-preset(idx); }
+                        }
+                        ToolButton {
+                            text: "Save…";
+                            chip: true;
+                            clicked => { root.saving-preset = !root.saving-preset; }
+                        }
+                        if root.preset-deletable: ToolButton {
+                            icon: Icons.trash;
+                            icon-only: true;
+                            danger: true;
+                            label: "Delete saved preset";
+                            clicked => { root.delete-preset(); }
+                        }
+                    }
+                    if root.saving-preset: HorizontalLayout {
+                        spacing: 6px;
+                        LineEdit {
+                            placeholder-text: "Preset name…";
+                            text <=> root.new-preset-name;
+                            horizontal-stretch: 1;
+                            accepted(t) => {
+                                root.save-preset(t);
+                                root.new-preset-name = "";
+                                root.saving-preset = false;
+                            }
+                        }
+                        ToolButton {
+                            text: "Save";
+                            primary: true;
+                            chip: true;
+                            enabled: root.new-preset-name != "";
+                            clicked => {
+                                root.save-preset(root.new-preset-name);
+                                root.new-preset-name = "";
+                                root.saving-preset = false;
+                            }
+                        }
+                    }
+                    if root.preset-status != "": Text {
+                        text: root.preset-status;
+                        color: Theme.accent;
+                        font-size: 11px;
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.border; }
+
+                // PHOTO CONTROLS
+                if root.media-tab == 0: VerticalLayout {
+                    spacing: 10px;
+                    SectionLabel { text: "PHOTO FORMAT & QUALITY"; }
+
+                    Choice {
+                        model: [
+                            "JPEG (.jpg) · Universal",
+                            "WebP (.webp) · Modern fast",
+                            "AVIF (.avif) · High compression",
+                            "JPEG XL (.jxl) · Archival & modern",
+                            "PNG (.png) · Lossless",
+                        ];
+                        current-index <=> root.photo-format;
+                        label: "Target photo format";
+                        flexible: true;
+                        selected(_) => { root.config-changed(); }
+                    }
+
+                    if root.photo-format != 4: VerticalLayout {
+                        spacing: 4px;
+                        HorizontalLayout {
+                            Text { text: "Quality"; color: Theme.secondary; font-size: 12px; horizontal-stretch: 1; }
+                            Text {
+                                text: root.lossless-active ? "Lossless" : (root.photo-quality + " / 100");
+                                color: Theme.foreground;
+                                font-size: 12px;
+                                font-weight: 600;
+                            }
+                        }
+                        Slider {
+                            minimum: 10;
+                            maximum: 100;
+                            value: root.photo-quality;
+                            enabled: !root.lossless-active;
+                            changed(v) => { root.photo-quality = round(v); root.config-changed(); }
+                        }
+                        if root.photo-format == 3 && root.jxl-lossless-jpeg: Text {
+                            text: "JPEGs use bit-reversible recompression; Quality applies to RAW/PNG/other sources.";
+                            color: Theme.muted;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text { text: "Compression effort"; color: Theme.secondary; font-size: 12px; }
+                        SegmentedControl {
+                            options: ["Fast", "Balanced", "Best"];
+                            current-index <=> root.photo-speed;
+                            selected(_) => { root.config-changed(); }
+                        }
+                    }
+
+                    // Advanced Photo Disclosure
+                    ToolButton {
+                        text: (root.advanced-open ? "▾ Hide advanced photo options" : "▸ Advanced photo options");
+                        align-left: true;
+                        clicked => { root.advanced-open = !root.advanced-open; }
+                    }
+
+                    if root.advanced-open: Rectangle {
+                        background: Theme.raised;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.border;
+
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 8px;
+
+                            if root.photo-format == 1 || root.photo-format == 3: CheckBox {
+                                text: "Lossless compression";
+                                checked <=> root.photo-lossless;
+                                toggled => { root.config-changed(); }
+                            }
+
+                            if root.photo-format == 0: VerticalLayout {
+                                spacing: 6px;
+                                Text { text: "Chroma subsampling"; color: Theme.secondary; font-size: 11px; }
+                                SegmentedControl {
+                                    options: ["4:2:0", "4:2:2", "4:4:4"];
+                                    current-index <=> root.jpeg-subsampling;
+                                    selected(_) => { root.config-changed(); }
+                                }
+                                CheckBox {
+                                    text: "Progressive JPEG";
+                                    checked <=> root.jpeg-progressive;
+                                    toggled => { root.config-changed(); }
+                                }
+                            }
+
+                            if root.photo-format == 1: CheckBox {
+                                text: "Sharp YUV (cleaner edges & text)";
+                                checked <=> root.webp-sharp-yuv;
+                                toggled => { root.config-changed(); }
+                            }
+
+                            if root.photo-format == 3: CheckBox {
+                                text: "Bit-reversible JPEG recompression";
+                                checked <=> root.jxl-lossless-jpeg;
+                                toggled => { root.config-changed(); }
+                            }
+
+                            VerticalLayout {
+                                spacing: 4px;
+                                Text { text: "Resize (never upscales)"; color: Theme.secondary; font-size: 11px; }
+                                Choice {
+                                    model: ["Original dimensions", "Max long edge (px)", "Scale percentage (%)"];
+                                    current-index <=> root.resize-mode;
+                                    label: "Resize mode";
+                                    flexible: true;
+                                    selected(_) => { root.config-changed(); }
+                                }
+                                if root.resize-mode == 1: VerticalLayout {
+                                    spacing: 2px;
+                                    HorizontalLayout {
+                                        Text { text: "Max edge"; color: Theme.muted; font-size: 11px; horizontal-stretch: 1; }
+                                        Text { text: root.resize-max-edge + " px"; color: Theme.foreground; font-size: 11px; }
+                                    }
+                                    Slider {
+                                        minimum: 640;
+                                        maximum: 6000;
+                                        step: 64;
+                                        value: root.resize-max-edge;
+                                        changed(v) => { root.resize-max-edge = round(v); root.config-changed(); }
+                                    }
+                                }
+                                if root.resize-mode == 2: VerticalLayout {
+                                    spacing: 2px;
+                                    HorizontalLayout {
+                                        Text { text: "Scale"; color: Theme.muted; font-size: 11px; horizontal-stretch: 1; }
+                                        Text { text: root.resize-percent + "%"; color: Theme.foreground; font-size: 11px; }
+                                    }
+                                    Slider {
+                                        minimum: 15;
+                                        maximum: 95;
+                                        step: 5;
+                                        value: root.resize-percent;
+                                        changed(v) => { root.resize-percent = round(v); root.config-changed(); }
+                                    }
+                                }
+                            }
+
+                            CheckBox {
+                                text: "Bake Ibis rotation into pixels";
+                                checked <=> root.bake-rotation;
+                                toggled => { root.config-changed(); }
+                            }
+                        }
+                    }
+                }
+
+                // VIDEO CONTROLS
+                if root.media-tab == 1: VerticalLayout {
+                    spacing: 10px;
+                    SectionLabel { text: "VIDEO CODEC & QUALITY (FFMPEG)"; }
+
+                    Choice {
+                        model: [
+                            "H.265 / HEVC · Best balance",
+                            "H.264 / AVC · Max compatibility",
+                            "AV1 · Highest compression",
+                            "VP9 · WebM open format",
+                        ];
+                        current-index <=> root.video-codec;
+                        label: "Target video codec";
+                        flexible: true;
+                        selected(_) => { root.config-changed(); }
+                    }
+
+                    VerticalLayout {
+                        spacing: 4px;
+                        HorizontalLayout {
+                            Text { text: "Quality"; color: Theme.secondary; font-size: 12px; horizontal-stretch: 1; }
+                            Text { text: root.video-quality-label; color: Theme.foreground; font-size: 12px; font-weight: 600; }
+                        }
+                        Slider {
+                            minimum: 10;
+                            maximum: 100;
+                            value: root.video-quality;
+                            changed(v) => { root.video-quality = round(v); root.config-changed(); }
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text { text: "Encoder speed"; color: Theme.secondary; font-size: 12px; }
+                        SegmentedControl {
+                            options: ["Fast", "Balanced", "Best"];
+                            current-index <=> root.video-speed;
+                            selected(_) => { root.config-changed(); }
+                        }
+                    }
+
+                    if root.video-hw-available: CheckBox {
+                        text: "Use hardware encoder (" + root.video-hw-label + ")";
+                        checked <=> root.video-use-hw;
+                        toggled => { root.config-changed(); }
+                    }
+
+                    // Advanced Video Disclosure
+                    ToolButton {
+                        text: (root.advanced-open ? "▾ Hide advanced video options" : "▸ Advanced video options");
+                        align-left: true;
+                        clicked => { root.advanced-open = !root.advanced-open; }
+                    }
+
+                    if root.advanced-open: Rectangle {
+                        background: Theme.raised;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.border;
+
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 8px;
+
+                            Text { text: "Container"; color: Theme.secondary; font-size: 11px; }
+                            SegmentedControl {
+                                options: ["MP4", "MKV", "WebM", "MOV"];
+                                current-index <=> root.video-container;
+                                selected(_) => { root.config-changed(); }
+                            }
+
+                            Text { text: "Encoder"; color: Theme.secondary; font-size: 11px; }
+                            Choice {
+                                model: root.video-encoder-options;
+                                current-index <=> root.video-encoder-index;
+                                label: "FFmpeg encoder";
+                                flexible: true;
+                                selected(_) => { root.config-changed(); }
+                            }
+
+                            Text { text: "Max resolution"; color: Theme.secondary; font-size: 11px; }
+                            Choice {
+                                model: ["Original", "4K (2160p)", "1440p", "1080p", "720p"];
+                                current-index <=> root.video-res-cap;
+                                label: "Resolution cap";
+                                flexible: true;
+                                selected(_) => { root.config-changed(); }
+                            }
+
+                            Text { text: "Max frame rate"; color: Theme.secondary; font-size: 11px; }
+                            SegmentedControl {
+                                options: ["Orig", "60", "30", "24"];
+                                current-index <=> root.video-fps-cap;
+                                selected(_) => { root.config-changed(); }
+                            }
+
+                            CheckBox {
+                                text: "10-bit color depth (reduces banding)";
+                                checked <=> root.video-ten-bit;
+                                toggled => { root.config-changed(); }
+                            }
+
+                            Text { text: "Audio"; color: Theme.secondary; font-size: 11px; }
+                            Choice {
+                                model: [
+                                    "Auto (AAC / Opus)",
+                                    "Copy stream (no re-encode)",
+                                    "AAC",
+                                    "Opus",
+                                    "FLAC (lossless)",
+                                    "Remove audio",
+                                ];
+                                current-index <=> root.video-audio-mode;
+                                label: "Audio mode";
+                                flexible: true;
+                                selected(_) => { root.config-changed(); }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.border; }
+
+                // RAW + JPEG PAIR SELECTOR (shown only when pairs are in selection)
+                if root.has-pairs: VerticalLayout {
+                    spacing: 6px;
+                    SectionLabel { text: "PAIRED RAW + JPEG FILES"; }
+                    SegmentedControl {
+                        options: ["JPEG only", "RAW only", "Both"];
+                        current-index <=> root.pair-mode;
+                        selected(_) => { root.config-changed(); }
+                    }
+                }
+
+                // OUTPUT MODE & DESTINATION
+                VerticalLayout {
+                    spacing: 8px;
+                    SectionLabel { text: "OUTPUT"; }
+
+                    Choice {
+                        model: [
+                            "Save to folder",
+                            "In place · Move original to Trash",
+                            "In place · Delete original immediately",
+                        ];
+                        current-index <=> root.output-mode;
+                        label: "Output mode";
+                        flexible: true;
+                        selected(_) => { root.config-changed(); }
+                    }
+
+                    if root.output-mode == 0: VerticalLayout {
+                        spacing: 6px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 28px;
+                                border-radius: 6px;
+                                background: Theme.raised;
+                                border-width: 1px;
+                                border-color: Theme.control-border;
+                                Text {
+                                    x: 8px;
+                                    width: parent.width - 16px;
+                                    height: parent.height;
+                                    text: root.destination != "" ? root.destination : "No folder chosen…";
+                                    color: root.destination != "" ? Theme.foreground : Theme.muted;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                            ToolButton {
+                                text: "Choose…";
+                                icon: Icons.folder;
+                                chip: true;
+                                clicked => { root.choose-destination(); }
+                            }
+                        }
+
+                        if root.recent-destinations.length > 0: HorizontalLayout {
+                            spacing: 4px;
+                            for rec in root.recent-destinations: ToolButton {
+                                text: rec.label;
+                                chip: true;
+                                content-inset: 6px;
+                                min-width: 0px;
+                                horizontal-stretch: 1;
+                                clicked => { root.select-destination(rec.path); }
+                            }
+                        }
+
+                        CheckBox {
+                            text: "Preserve subfolder structure";
+                            checked <=> root.preserve-subfolders;
+                            toggled => { root.config-changed(); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: "If target exists:"; color: Theme.secondary; font-size: 11px; vertical-alignment: center; }
+                        Choice {
+                            model: ["Auto-rename (-1)", "Skip existing", "Ask each time"];
+                            current-index <=> root.collision-policy;
+                            label: "Collision policy";
+                            flexible: true;
+                            selected(_) => { root.config-changed(); }
+                        }
+                    }
+
+                    if root.output-mode == 1: Text {
+                        text: "Originals are moved to system Trash after each file is verified (Undo supported).";
+                        color: Theme.muted;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+
+                    if root.output-mode == 2: Rectangle {
+                        background: #2b1619;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #632b32;
+                        HorizontalLayout {
+                            padding: 8px;
+                            Text {
+                                text: "Deletes each original immediately after verifying the converted output, freeing disk space progressively. Cannot be undone.";
+                                color: Theme.danger;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+
+                // METADATA & SAFEGUARDS
+                VerticalLayout {
+                    spacing: 6px;
+                    CheckBox {
+                        text: "Preserve all metadata & original dates";
+                        checked <=> root.preserve-metadata;
+                        toggled => { root.config-changed(); }
+                    }
+                    CheckBox {
+                        text: "Skip if converted file is larger";
+                        checked <=> root.skip-if-larger;
+                        toggled => { root.config-changed(); }
+                    }
+                    CheckBox {
+                        text: "Skip files already in target format";
+                        checked <=> root.skip-same-format;
+                        toggled => { root.config-changed(); }
+                    }
+                }
+
+                // Plan preview & warnings
+                if root.plan-summary != "": Text {
+                    text: root.plan-summary;
+                    color: Theme.secondary;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+                if root.plan-warning != "": Text {
+                    text: root.plan-warning;
+                    color: #f6cb82;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        // Sticky footer actions
+        Rectangle {
+            height: 54px;
+            background: Theme.toolbar;
+            Rectangle { y: 0px; width: parent.width; height: 1px; background: Theme.border; }
+            HorizontalLayout {
+                padding: 10px;
+                spacing: 8px;
+
+                ToolButton {
+                    text: root.media-tab == 1 ? "Test Clip" : "Test Convert";
+                    chip: true;
+                    active: root.compare-stale;
+                    enabled: !root.compare-loading;
+                    clicked => { root.run-test(); }
+                }
+                ToolButton {
+                    text: root.actionable-count == 1 ? "Convert 1 file" : ("Convert " + root.actionable-count + " files");
+                    primary: root.output-mode != 2;
+                    danger: root.output-mode == 2;
+                    chip: true;
+                    horizontal-stretch: 1;
+                    enabled: root.actionable-count > 0;
+                    clicked => { root.start(); }
+                }
+            }
+        }
+    }
+}

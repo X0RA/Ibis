@@ -1,3 +1,4 @@
+mod convert;
 mod duplicates;
 mod file_actions;
 mod import;
@@ -20,6 +21,7 @@ pub(super) const PAGE_HOME: i32 = 0;
 pub(super) const PAGE_LIBRARY: i32 = 1;
 pub(super) const PAGE_IMPORT_DEVICES: i32 = 2;
 pub(super) const PAGE_IMPORT_BROWSER: i32 = 3;
+pub(super) const PAGE_CONVERT: i32 = 4;
 
 slint::include_modules!();
 
@@ -345,7 +347,11 @@ pub fn run(
                     state.preview_entry = None;
                     state.preview_generation = state.preview_generation.wrapping_add(1);
                     drop(state);
-                    window.invoke_focus_import_browser();
+                    if window.get_active_page() == PAGE_CONVERT {
+                        window.invoke_focus_convert();
+                    } else {
+                        window.invoke_focus_import_browser();
+                    }
                 } else {
                     {
                         let mut state = state.lock().unwrap();

@@ -28,4 +28,34 @@ int photo_jpeg_read(void *decoder, const unsigned char *bytes, size_t length,
                          static_cast<int>(width), 0, static_cast<int>(height), TJPF_RGB, 0);
 }
 void photo_jpeg_close(void *decoder) { tjDestroy(decoder); }
+
+// subsampling: 0 = 4:2:0, 1 = 4:2:2, 2 = 4:4:4
+int photo_jpeg_encode(const unsigned char *rgb, unsigned width, unsigned height,
+                      int quality, int subsampling, int progressive,
+                      unsigned char **out_buf, size_t *out_len) {
+    if (!rgb || width == 0 || height == 0 || !out_buf || !out_len) return -1;
+    tjhandle enc = tjInitCompress();
+    if (!enc) return -1;
+    int samp = TJSAMP_420;
+    if (subsampling == 1) samp = TJSAMP_422;
+    else if (subsampling == 2) samp = TJSAMP_444;
+    int flags = TJFLAG_ACCURATEDCT;
+    if (progressive) flags |= TJFLAG_PROGRESSIVE;
+    unsigned char *buf = nullptr;
+    unsigned long size = 0;
+    int rc = tjCompress2(enc, rgb, static_cast<int>(width), 0, static_cast<int>(height),
+                         TJPF_RGB, &buf, &size, samp, quality, flags);
+    tjDestroy(enc);
+    if (rc != 0 || !buf || size == 0) {
+        if (buf) tjFree(buf);
+        return -1;
+    }
+    *out_buf = buf;
+    *out_len = static_cast<size_t>(size);
+    return 0;
+}
+
+void photo_jpeg_free(unsigned char *buf) {
+    if (buf) tjFree(buf);
+}
 }

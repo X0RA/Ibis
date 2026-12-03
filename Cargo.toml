@@ -17,6 +17,10 @@ libheif-rs = { version = "3.0", default-features = false, features = ["v1_17"] }
 jxl-oxide = { version = "0.12.6", features = ["image", "moxcms"] }
 moxcms = "0.8.1"
 fast_image_resize = { version = "6.1", features = ["image"] }
+webp = { version = "0.3.1", default-features = false }
+ravif = { version = "0.13.0", default-features = false, features = ["threading"] }
+rgb = "0.8"
+oxipng = { version = "10.2.1", default-features = false, features = ["parallel"] }
 rfd = "0.17"
 libmpv2 = "6.0"
 libmpv2-sys = "4.0"
@@ -86,4 +90,16 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.fast_image_resize]
+opt-level = 3
+
+[profile.dev.package.rav1e]
+opt-level = 3
+
+[profile.dev.package.ravif]
+opt-level = 3
+
+[profile.dev.package.oxipng]
+opt-level = 3
+
+[profile.dev.package.libwebp-sys]
 opt-level = 3

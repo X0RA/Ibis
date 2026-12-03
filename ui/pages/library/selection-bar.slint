@@ -11,6 +11,7 @@ export component SelectionBar inherits Rectangle {
     callback select-all();
     callback clear-selection();
     callback invert-selection();
+    callback convert();
     callback organize();
     callback trash-selected();
     callback done();
@@ -113,6 +114,17 @@ export component SelectionBar inherits Rectangle {
         Rectangle {
             horizontal-stretch: 1;
             min-width: 4px;
+        }
+
+        ToolButton {
+            text: root.compact ? "Convert" : "Convert…";
+            label: "Convert or compress selected items";
+            icon: Icons.layers;
+            chip: true;
+            content-inset: root.compact ? 8px : 10px;
+            enabled: !root.busy && root.selected-count > 0;
+            opacity: !root.busy && root.selected-count > 0 ? 1.0 : 0.55;
+            clicked => { root.convert(); }
         }
 
         ToolButton {

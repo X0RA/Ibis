@@ -10,7 +10,7 @@ use super::{
     },
 };
 use crate::app::{
-    AppWindow, ContextItem, State, file_actions, organize,
+    AppWindow, ContextItem, State, convert, file_actions, organize,
     state::{
         apply_moved_paths_in_state, remove_paths_from_state, resolve_entry_by_path,
         restore_entries_in_state,
@@ -407,7 +407,7 @@ pub(super) fn wire_actions(w: &AppWindow, ctx: &LibraryCtx) {
                             rec.items.len(),
                             rec.destination.to_string_lossy().into_owned(),
                         )),
-                        Some(UndoAction::Trash(_)) => None,
+                        Some(UndoAction::Convert(_)) | Some(UndoAction::Trash(_)) => None,
                     }
                 };
                 if let Some((is_copy, count, dest)) = peek_organize {
@@ -430,6 +430,75 @@ pub(super) fn wire_actions(w: &AppWindow, ctx: &LibraryCtx) {
                     };
                     w.set_undo_confirm_detail(detail.into());
                     w.set_undo_confirm_open(true);
+                    return;
+                }
+                if matches!(undo.borrow().last(), Some(UndoAction::Convert(_))) {
+                    let Some(UndoAction::Convert(rec)) = undo.borrow_mut().pop() else {
+                        return;
+                    };
+                    busy.set(true);
+                    let weak_done = w.as_weak();
+                    let s_done = s.clone();
+                    let undo_done = undo.clone();
+                    let busy_done = busy.clone();
+                    let sup_worker = suppressor.clone();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let res = convert::undo_convert(&rec, |paths| {
+                            SuppressGuard::new(sup_worker.clone(), paths, WATCH_SUPPRESS_TTL)
+                        });
+                        let _ = tx.send(res);
+                    });
+                    crate::app::poll_channel_25ms(weak_done, rx, move |w, res| {
+                        busy_done.set(false);
+                        let current_folder = PathBuf::from(w.get_folder().as_str());
+                        if !res.removed_targets.is_empty() || !res.restored_entries.is_empty() {
+                            let mut s = s_done.lock().unwrap();
+                            for p in &res.removed_targets {
+                                if let Some(png) = s.thumbs.remove(p) {
+                                    let _ = std::fs::remove_file(png);
+                                }
+                            }
+                            remove_paths_from_state(&mut s, &res.removed_targets);
+                            let restored_in_folder: Vec<_> = res
+                                .restored_entries
+                                .into_iter()
+                                .filter(|(_, _, folder)| *folder == current_folder)
+                                .map(|(entry, edit, _)| (entry, edit))
+                                .collect();
+                            restore_entries_in_state(&mut s, restored_in_folder);
+                            refresh_filter_options(&w, &mut s);
+                            project_with_selection(&w, &mut s, None, None);
+                        }
+                        if !res.remaining.is_empty() {
+                            undo_done.borrow_mut().push(UndoAction::Convert(
+                                convert::ConvertUndoRecord {
+                                    items: res.remaining,
+                                },
+                            ));
+                        }
+                        if res.failed > 0 || res.skipped > 0 {
+                            notice(
+                                &w,
+                                Err(res.first_error.unwrap_or_else(|| {
+                                    format!(
+                                        "Restored {} · {} skipped · {} failed",
+                                        res.restored, res.skipped, res.failed
+                                    )
+                                })),
+                            );
+                        } else {
+                            let count = res.restored.max(1);
+                            notice(
+                                &w,
+                                Ok(if count == 1 {
+                                    "Undid conversion and restored original".into()
+                                } else {
+                                    format!("Undid conversion and restored {count} originals")
+                                }),
+                            );
+                        }
+                    });
                     return;
                 }
                 let Some(UndoAction::Trash(batch)) = undo.borrow_mut().pop() else {

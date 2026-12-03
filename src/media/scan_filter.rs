@@ -17,7 +17,11 @@ pub enum ScanFilter {
     Extension,
 }
 
-/// Skip VCS metadata directories, OS junk directories, and macOS AppleDouble / Finder metadata files.
+/// Filename marker for in-flight conversion temporary files (excluded from scans & watchers).
+pub const CONVERT_TEMP_MARKER: &str = ".ibis-convert-tmp.";
+
+/// Skip VCS metadata directories, OS junk directories, macOS AppleDouble / Finder metadata files,
+/// and Ibis's own conversion temporary files.
 pub fn is_excluded_entry_name(name: &OsStr, is_dir: bool) -> bool {
     let Some(text) = name.to_str() else {
         return false;
@@ -37,7 +41,7 @@ pub fn is_excluded_entry_name(name: &OsStr, is_dir: bool) -> bool {
                 | "node_modules"
         )
     } else {
-        text == ".DS_Store" || text.starts_with("._")
+        text == ".DS_Store" || text.starts_with("._") || text.contains(CONVERT_TEMP_MARKER)
     }
 }
 

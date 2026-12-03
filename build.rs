@@ -47,16 +47,18 @@ fn main() {
             .expect("Install libmpv development files (mpv / libmpv-dev)");
     }
     println!("cargo:rerun-if-changed=src/native/raw.cpp");
+    println!("cargo:rerun-if-changed=src/native/jpeg.cpp");
+    println!("cargo:rerun-if-changed=src/native/jxl.cpp");
     let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     let mut build = cc::Build::new();
     build
         .cpp(true)
         .file("src/native/raw.cpp")
-        .file("src/native/jpeg.cpp");
+        .file("src/native/jpeg.cpp")
+        .file("src/native/jxl.cpp");
     if !msvc {
         build.std("c++11");
     }
-    println!("cargo:rerun-if-changed=src/native/jpeg.cpp");
     if msvc {
         let lib = vcpkg::find_package("libraw").expect("Install LibRaw 0.22+ using vcpkg");
         for path in lib.include_paths {
@@ -115,6 +117,47 @@ fn main() {
     };
     for path in jpeg_paths {
         build.include(path);
+    }
+    if msvc {
+        let lib = vcpkg::find_package("libjxl").expect("Install libjxl using vcpkg");
+        for path in lib.include_paths {
+            build.include(path);
+        }
+    } else {
+        let macos = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
+        for pkg in ["libjxl", "libjxl_threads"] {
+            let lib = pkg_config::Config::new()
+                .cargo_metadata(!macos)
+                .probe(pkg)
+                .unwrap_or_else(|e| {
+                    panic!("Install libjxl development files (jpeg-xl / libjxl-dev) for {pkg}: {e}")
+                });
+            if macos {
+                for path in &lib.link_paths {
+                    println!("cargo:rustc-link-search=native={}", path.display());
+                }
+                for name in &lib.libs {
+                    if name != "stdc++" {
+                        println!("cargo:rustc-link-lib={name}");
+                    }
+                }
+                for path in &lib.framework_paths {
+                    println!("cargo:rustc-link-search=framework={}", path.display());
+                }
+                for name in &lib.frameworks {
+                    println!("cargo:rustc-link-lib=framework={name}");
+                }
+                for path in &lib.link_files {
+                    println!("cargo:rustc-link-arg={}", path.display());
+                }
+                for args in &lib.ld_args {
+                    println!("cargo:rustc-link-arg=-Wl,{}", args.join(","));
+                }
+            }
+            for path in lib.include_paths {
+                build.include(path);
+            }
+        }
     }
     build.compile("photo_decoders");
 

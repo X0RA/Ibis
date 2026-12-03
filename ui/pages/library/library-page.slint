@@ -140,7 +140,7 @@ export component LibraryPage inherits Rectangle {
     private property <ContextItem> ctx-item;
     private property <length> ctx-menu-x;
     private property <length> ctx-menu-y;
-    private property <length> ctx-menu-h: 235px;
+    private property <length> ctx-menu-h: 263px;
     private property <int> ctx-cursor: 0;
 
     callback choose-folder();
@@ -164,6 +164,7 @@ export component LibraryPage inherits Rectangle {
     callback context-rate(string, int);
     callback context-toggle-reject(string);
     callback context-rotate(string);
+    callback context-convert(string);
     callback context-action(string, string);
     callback filter-by-dimensions(string);
     callback filter-by-camera(string);
@@ -178,7 +179,8 @@ export component LibraryPage inherits Rectangle {
     callback invert-selection();
     callback trash-selected();
 
-    // Organize modal callbacks
+    // Organize & Convert modal callbacks
+    callback open-convert();
     callback open-organize();
     callback organize-close();
     callback organize-choose-destination();
@@ -223,7 +225,7 @@ export component LibraryPage inherits Rectangle {
         let rel-y = abs-y - root.absolute-position.y;
         let menu-w = 276px;
         let has-pivot = root.ctx-item.dimensions-label != "" || root.ctx-item.camera-label != "" || root.ctx-item.format-label != "";
-        let menu-h = 235px
+        let menu-h = 263px
             + (has-pivot ? 9px : 0px)
             + (root.ctx-item.dimensions-label != "" ? 28px : 0px)
             + (root.ctx-item.camera-label != "" ? 28px : 0px)
@@ -503,6 +505,7 @@ export component LibraryPage inherits Rectangle {
                 select-all => { root.select-all-visible(); keys.focus(); }
                 clear-selection => { root.clear-selection(); keys.focus(); }
                 invert-selection => { root.invert-selection(); keys.focus(); }
+                convert => { root.open-convert(); }
                 organize => { root.open-organize(); }
                 trash-selected => { root.trash-selected(); keys.focus(); }
                 done => { root.exit-select-mode(); keys.focus(); }
@@ -721,6 +724,7 @@ export component LibraryPage inherits Rectangle {
         context-rate(p, r) => { root.context-rate(p, r); }
         context-toggle-reject(p) => { root.context-toggle-reject(p); }
         context-rotate(p) => { root.context-rotate(p); }
+        context-convert(p) => { root.context-convert(p); }
         context-action(a, p) => { root.context-action(a, p); }
         filter-by-dimensions(p) => { root.filter-by-dimensions(p); }
         filter-by-camera(p) => { root.filter-by-camera(p); }

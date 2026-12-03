@@ -1,0 +1,371 @@
+import { ToolButton } from "../../components/tool-button.slint";
+import { Icons } from "../../icons.slint";
+import { Theme } from "../../theme.slint";
+import { ConvertRecentFolder } from "convert-types.slint";
+import { CompareViewport } from "compare-viewport.slint";
+import { ConvertControls } from "convert-controls.slint";
+import { ConvertOverlays } from "convert-overlays.slint";
+
+export component ConvertPage inherits Rectangle {
+    // Phase: 0 = hidden, 1 = setup, 2 = running, 3 = conflict, 4 = summary
+    in property <int> phase: 1;
+    in property <bool> delete-confirm-open: false;
+    in property <string> delete-confirm-text;
+
+    in property <int> photo-count: 0;
+    in property <int> video-count: 0;
+    in-out property <int> media-tab: 0;
+    in-out property <bool> include-photos: true;
+    in-out property <bool> include-videos: true;
+
+    // Presets
+    in property <[string]> preset-labels;
+    in-out property <int> preset-index: -1;
+    in property <bool> preset-deletable: false;
+    in property <string> preset-status;
+
+    // Photo settings
+    in-out property <int> photo-format: 1;
+    in-out property <int> photo-quality: 82;
+    in-out property <int> photo-speed: 1;
+    in-out property <bool> photo-lossless: false;
+    in-out property <int> jpeg-subsampling: 0;
+    in-out property <bool> jpeg-progressive: true;
+    in-out property <bool> webp-sharp-yuv: true;
+    in-out property <bool> jxl-lossless-jpeg: true;
+    in-out property <int> resize-mode: 0;
+    in-out property <int> resize-max-edge: 2048;
+    in-out property <int> resize-percent: 50;
+    in-out property <bool> bake-rotation: true;
+
+    // Video settings
+    in-out property <int> video-codec: 0;
+    in-out property <int> video-container: 0;
+    in-out property <int> video-quality: 72;
+    in property <string> video-quality-label;
+    in-out property <int> video-speed: 1;
+    in-out property <bool> video-use-hw: false;
+    in property <bool> video-hw-available: false;
+    in property <string> video-hw-label;
+    in property <[string]> video-encoder-options;
+    in-out property <int> video-encoder-index: 0;
+    in-out property <bool> video-ten-bit: false;
+    in-out property <int> video-res-cap: 0;
+    in-out property <int> video-fps-cap: 0;
+    in-out property <int> video-audio-mode: 0;
+    in-out property <int> video-audio-bitrate: 160;
+
+    // Output
+    in property <bool> has-pairs: false;
+    in-out property <int> pair-mode: 0;
+    in-out property <int> output-mode: 0;
+    in property <string> destination;
+    in property <[ConvertRecentFolder]> recent-destinations;
+    in-out property <bool> preserve-subfolders: false;
+    in-out property <int> collision-policy: 0;
+    in-out property <bool> preserve-metadata: true;
+    in-out property <bool> skip-if-larger: false;
+    in-out property <bool> skip-same-format: false;
+
+    // Plan
+    in property <int> actionable-count: 0;
+    in property <string> plan-summary;
+    in property <string> plan-warning;
+
+    // Compare viewport
+    in property <image> orig-image;
+    in property <float> orig-width;
+    in property <float> orig-height;
+    in property <image> conv-image;
+    in property <float> conv-width;
+    in property <float> conv-height;
+    in property <string> orig-label;
+    in property <string> conv-label;
+    in property <string> sample-title;
+    in property <string> sample-position;
+    in property <bool> can-prev-sample: false;
+    in property <bool> can-next-sample: false;
+    in property <bool> sample-is-video: false;
+    in property <bool> compare-loading: false;
+    in property <bool> compare-stale: false;
+    in property <string> compare-note;
+    in property <string> compare-error;
+    in property <int> compare-revision: 0;
+    in property <float> video-duration: 0;
+    in-out property <float> clip-start: 0;
+    in-out property <int> clip-length-index: 1;
+    in-out property <float> inspect-offset: 0;
+    in property <bool> clip-ready: false;
+    in property <string> video-projection;
+
+    // Run / Conflict / Summary
+    in property <int> run-completed: 0;
+    in property <int> run-total: 0;
+    in property <float> run-progress: 0.0;
+    in property <string> run-current;
+    in property <string> run-detail;
+    in property <string> run-saved;
+    in property <string> conflict-file-name;
+    in property <string> conflict-target-path;
+    in property <string> conflict-renamed-name;
+    in property <string> conflict-sizes;
+    in property <int> conflict-remaining: 0;
+    in-out property <bool> conflict-remember: false;
+    in property <string> summary-title;
+    in property <string> summary-detail;
+    in property <string> summary-error;
+    in property <bool> summary-can-open-dest: false;
+    in property <[string]> summary-notes;
+
+    callback close();
+    callback open-settings();
+    callback switch-tab(int);
+    callback config-changed();
+    callback select-preset(int);
+    callback save-preset(string);
+    callback delete-preset();
+    callback choose-destination();
+    callback select-destination(string);
+    callback prev-sample();
+    callback next-sample();
+    callback run-test();
+    callback clip-changed();
+    callback inspect-frame-changed(float);
+    callback play-clip();
+    callback start();
+    callback confirm-delete-start();
+    callback cancel-delete-confirm();
+    callback cancel-run();
+    callback resolve-conflict(bool, bool);
+    callback open-destination();
+    callback finish-summary();
+
+    background: Theme.background;
+    forward-focus: page-focus;
+
+    public function focus-content() { viewport.focus-content(); }
+
+    page-focus := FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                if root.delete-confirm-open {
+                    root.cancel-delete-confirm();
+                    return accept;
+                }
+                if controls.saving-preset {
+                    controls.saving-preset = false;
+                    return accept;
+                }
+                if root.phase == 1 {
+                    root.close();
+                    return accept;
+                }
+                if root.phase == 4 {
+                    root.finish-summary();
+                    return accept;
+                }
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            width: 100%;
+            height: 100%;
+            spacing: 0px;
+
+            // Top workspace header
+            Rectangle {
+                height: 44px;
+                background: Theme.toolbar;
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 10px;
+
+                    ToolButton {
+                        text: "Library";
+                        icon: Icons.back;
+                        chip: true;
+                        enabled: root.phase != 2 && root.phase != 3;
+                        clicked => { root.close(); }
+                    }
+
+                    Text {
+                        text: "Convert & Compress";
+                        color: Theme.foreground;
+                        font-size: 14px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: (root.photo-count > 0 ? (root.photo-count + (root.photo-count == 1 ? " photo" : " photos")) : "")
+                            + (root.photo-count > 0 && root.video-count > 0 ? " · " : "")
+                            + (root.video-count > 0 ? (root.video-count + (root.video-count == 1 ? " video" : " videos")) : "");
+                        color: Theme.muted;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+
+                    ToolButton {
+                        icon: Icons.settings;
+                        icon-only: true;
+                        label: "Settings";
+                        enabled: root.phase != 2 && root.phase != 3;
+                        clicked => { root.open-settings(); }
+                    }
+                }
+
+                Rectangle {
+                    y: parent.height - 1px;
+                    width: parent.width;
+                    height: 1px;
+                    background: Theme.border;
+                }
+            }
+
+            // Main split body: Compare Viewport (left) + Controls Sidebar (right)
+            HorizontalLayout {
+                vertical-stretch: 1;
+                spacing: 0px;
+
+                viewport := CompareViewport {
+                    horizontal-stretch: 1;
+                    min-width: 320px;
+                    orig-image: root.orig-image;
+                    orig-width: root.orig-width;
+                    orig-height: root.orig-height;
+                    conv-image: root.conv-image;
+                    conv-width: root.conv-width;
+                    conv-height: root.conv-height;
+                    orig-label: root.orig-label;
+                    conv-label: root.conv-label;
+                    sample-title: root.sample-title;
+                    sample-position: root.sample-position;
+                    can-prev-sample: root.can-prev-sample;
+                    can-next-sample: root.can-next-sample;
+                    is-video: root.sample-is-video;
+                    loading: root.compare-loading;
+                    stale: root.compare-stale;
+                    status-note: root.compare-note;
+                    error: root.compare-error;
+                    revision: root.compare-revision;
+                    video-duration: root.video-duration;
+                    clip-start <=> root.clip-start;
+                    clip-length-index <=> root.clip-length-index;
+                    inspect-offset <=> root.inspect-offset;
+                    clip-ready: root.clip-ready;
+                    video-projection: root.video-projection;
+                    prev-sample => { root.prev-sample(); }
+                    next-sample => { root.next-sample(); }
+                    run-test => { root.run-test(); }
+                    clip-changed => { root.clip-changed(); }
+                    inspect-frame-changed(v) => { root.inspect-frame-changed(v); }
+                    play-clip => { root.play-clip(); }
+                }
+
+                Rectangle {
+                    width: 1px;
+                    background: Theme.border;
+                }
+
+                controls := ConvertControls {
+                    width: clamp(root.width * 0.32, 320px, 390px);
+                    photo-count: root.photo-count;
+                    video-count: root.video-count;
+                    media-tab <=> root.media-tab;
+                    include-photos <=> root.include-photos;
+                    include-videos <=> root.include-videos;
+                    preset-labels: root.preset-labels;
+                    preset-index <=> root.preset-index;
+                    preset-deletable: root.preset-deletable;
+                    preset-status: root.preset-status;
+                    photo-format <=> root.photo-format;
+                    photo-quality <=> root.photo-quality;
+                    photo-speed <=> root.photo-speed;
+                    photo-lossless <=> root.photo-lossless;
+                    jpeg-subsampling <=> root.jpeg-subsampling;
+                    jpeg-progressive <=> root.jpeg-progressive;
+                    webp-sharp-yuv <=> root.webp-sharp-yuv;
+                    jxl-lossless-jpeg <=> root.jxl-lossless-jpeg;
+                    resize-mode <=> root.resize-mode;
+                    resize-max-edge <=> root.resize-max-edge;
+                    resize-percent <=> root.resize-percent;
+                    bake-rotation <=> root.bake-rotation;
+                    video-codec <=> root.video-codec;
+                    video-container <=> root.video-container;
+                    video-quality <=> root.video-quality;
+                    video-quality-label: root.video-quality-label;
+                    video-speed <=> root.video-speed;
+                    video-use-hw <=> root.video-use-hw;
+                    video-hw-available: root.video-hw-available;
+                    video-hw-label: root.video-hw-label;
+                    video-encoder-options: root.video-encoder-options;
+                    video-encoder-index <=> root.video-encoder-index;
+                    video-ten-bit <=> root.video-ten-bit;
+                    video-res-cap <=> root.video-res-cap;
+                    video-fps-cap <=> root.video-fps-cap;
+                    video-audio-mode <=> root.video-audio-mode;
+                    video-audio-bitrate <=> root.video-audio-bitrate;
+                    has-pairs: root.has-pairs;
+                    pair-mode <=> root.pair-mode;
+                    output-mode <=> root.output-mode;
+                    destination: root.destination;
+                    recent-destinations: root.recent-destinations;
+                    preserve-subfolders <=> root.preserve-subfolders;
+                    collision-policy <=> root.collision-policy;
+                    preserve-metadata <=> root.preserve-metadata;
+                    skip-if-larger <=> root.skip-if-larger;
+                    skip-same-format <=> root.skip-same-format;
+                    actionable-count: root.actionable-count;
+                    plan-summary: root.plan-summary;
+                    plan-warning: root.plan-warning;
+                    compare-stale: root.compare-stale;
+                    compare-loading: root.compare-loading;
+                    switch-tab(t) => { root.switch-tab(t); }
+                    config-changed => { root.config-changed(); }
+                    select-preset(i) => { root.select-preset(i); }
+                    save-preset(n) => { root.save-preset(n); }
+                    delete-preset => { root.delete-preset(); }
+                    choose-destination => { root.choose-destination(); }
+                    select-destination(p) => { root.select-destination(p); }
+                    run-test => { root.run-test(); }
+                    start => { root.start(); }
+                }
+            }
+        }
+
+        ConvertOverlays {
+            phase: root.phase;
+            delete-confirm-open: root.delete-confirm-open;
+            delete-confirm-text: root.delete-confirm-text;
+            run-completed: root.run-completed;
+            run-total: root.run-total;
+            run-progress: root.run-progress;
+            run-current: root.run-current;
+            run-detail: root.run-detail;
+            run-saved: root.run-saved;
+            conflict-file-name: root.conflict-file-name;
+            conflict-target-path: root.conflict-target-path;
+            conflict-renamed-name: root.conflict-renamed-name;
+            conflict-sizes: root.conflict-sizes;
+            conflict-remaining: root.conflict-remaining;
+            conflict-remember <=> root.conflict-remember;
+            summary-title: root.summary-title;
+            summary-detail: root.summary-detail;
+            summary-error: root.summary-error;
+            summary-can-open-dest: root.summary-can-open-dest;
+            summary-notes: root.summary-notes;
+            confirm-delete-start => { root.confirm-delete-start(); }
+            cancel-delete-confirm => { root.cancel-delete-confirm(); }
+            cancel-run => { root.cancel-run(); }
+            resolve-conflict(r, a) => { root.resolve-conflict(r, a); }
+            open-destination => { root.open-destination(); }
+            finish-summary => { root.finish-summary(); }
+        }
+    }
+}

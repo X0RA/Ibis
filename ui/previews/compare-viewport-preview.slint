@@ -1,0 +1,37 @@
+import "../assets/fonts/Inter.ttf";
+import { CompareViewport } from "../pages/convert/compare-viewport.slint";
+import { Theme } from "../theme.slint";
+
+export component CompareViewportPreview inherits Window {
+    default-font-family: "Inter";
+    title: "Compare Viewport Preview";
+    width: 1100px;
+    height: 700px;
+    background: Theme.background;
+
+    VerticalLayout {
+        CompareViewport {
+            vertical-stretch: 1;
+            orig-image: @image-url("fixtures/folder-thumbnail.svg");
+            orig-width: 600;
+            orig-height: 400;
+            conv-image: @image-url("fixtures/folder-thumbnail.svg");
+            conv-width: 600;
+            conv-height: 400;
+            orig-label: "Original · MOV · 3840×2160 · 248.0 MB";
+            conv-label: "H.265 (HEVC) (hevc_videotoolbox) · 3840×2160 · 3.8 MB clip (−79.2%)";
+            sample-title: "CLIP_0192.MOV";
+            sample-position: "1 / 3";
+            can-prev-sample: false;
+            can-next-sample: true;
+            is-video: true;
+            video-duration: 64.0;
+            clip-start: 16.0;
+            clip-length-index: 1;
+            inspect-offset: 2.3;
+            clip-ready: true;
+            video-projection: "Est. full video: 248.0 MB → ~48.6 MB (−80.4%) · 3.4× realtime";
+            status-note: "5s test clip encoded in 1.5s using hevc_videotoolbox";
+        }
+    }
+}

@@ -1,4 +1,5 @@
 pub mod decoder;
+pub mod encode;
 pub mod metadata;
 pub mod scan_filter;
 mod scanner;

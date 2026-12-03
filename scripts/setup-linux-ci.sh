@@ -7,7 +7,7 @@ sudo apt-get install -y build-essential clang cmake pkg-config curl ca-certifica
     libwayland-dev libx11-dev libxcb-shape0-dev libxcb-xfixes0-dev \
     libxcursor-dev libxi-dev libxkbcommon-dev libxrandr-dev \
     libheif-dev libheif-plugin-libde265 libheif-plugin-aomdec \
-    libturbojpeg0-dev libjpeg-dev liblcms2-dev zlib1g-dev \
+    libturbojpeg0-dev libjpeg-dev libjxl-dev liblcms2-dev zlib1g-dev \
     libglib2.0-dev libsqlite3-dev \
     ffmpeg libimage-exiftool-perl
 if ! pkg-config --atleast-version=0.22 libraw; then
