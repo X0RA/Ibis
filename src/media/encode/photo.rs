@@ -131,13 +131,17 @@ pub fn resize_rgba(img: &RgbaImage, target_w: u32, target_h: u32) -> Result<Rgba
 }
 
 fn has_transparency(img: &RgbaImage) -> bool {
-    img.as_raw().chunks_exact(4).any(|px| px[3] != 255)
+    img.as_raw()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|px| px[3] != 255)
 }
 
 fn rgba_to_rgb_flat(img: &RgbaImage) -> Vec<u8> {
     let raw = img.as_raw();
     let mut rgb = Vec::with_capacity((raw.len() / 4) * 3);
-    for px in raw.chunks_exact(4) {
+    for px in raw.as_chunks::<4>().0 {
         if px[3] == 255 {
             rgb.extend_from_slice(&px[..3]);
         } else {
@@ -276,7 +280,12 @@ fn try_encode_high_bit_depth_png(
     }
     let rgba16 = img.to_rgba16();
     let (w, h) = (rgba16.width(), rgba16.height());
-    let has_alpha = rgba16.as_raw().chunks_exact(4).any(|px| px[3] != u16::MAX);
+    let has_alpha = rgba16
+        .as_raw()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|px| px[3] != u16::MAX);
 
     let mut raw_png = Vec::new();
     let encoder = image::codecs::png::PngEncoder::new_with_quality(
@@ -292,7 +301,7 @@ fn try_encode_high_bit_depth_png(
         encoder.write_image(&be, w, h, image::ExtendedColorType::Rgba16)
     } else {
         let mut be = Vec::with_capacity((rgba16.as_raw().len() / 4) * 6);
-        for px in rgba16.as_raw().chunks_exact(4) {
+        for px in rgba16.as_raw().as_chunks::<4>().0 {
             be.extend_from_slice(&px[0].to_be_bytes());
             be.extend_from_slice(&px[1].to_be_bytes());
             be.extend_from_slice(&px[2].to_be_bytes());
@@ -462,7 +471,9 @@ fn encode_avif(img: &RgbaImage, config: &PhotoConfig) -> Result<Vec<u8>, String>
     let encoded = if alpha {
         let pixels: Vec<rgb::RGBA8> = img
             .as_raw()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| rgb::RGBA8::new(c[0], c[1], c[2], c[3]))
             .collect();
         encoder
@@ -471,7 +482,9 @@ fn encode_avif(img: &RgbaImage, config: &PhotoConfig) -> Result<Vec<u8>, String>
     } else {
         let pixels: Vec<rgb::RGB8> = img
             .as_raw()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| rgb::RGB8::new(c[0], c[1], c[2]))
             .collect();
         encoder
