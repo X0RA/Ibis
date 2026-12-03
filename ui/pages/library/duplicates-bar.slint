@@ -1,4 +1,4 @@
-import { ScrollView } from "std-widgets.slint";
+import { ScrollView, Slider } from "std-widgets.slint";
 import { ToolButton } from "../../components/tool-button.slint";
 import { Icons } from "../../icons.slint";
 import { Theme } from "../../theme.slint";
@@ -8,7 +8,7 @@ component PresetMenu inherits Rectangle {
     in property <string> text: "Auto-select…";
     in property <string> label: "Auto-select duplicates";
     in property <bool> enabled: true;
-    in property <length> popup-min-width: 224px;
+    in property <length> popup-min-width: 240px;
     callback selected(int);
 
     private property <int> cursor: 0;
@@ -126,25 +126,174 @@ component PresetMenu inherits Rectangle {
     }
 }
 
+component CompactSimilarityPopover inherits Rectangle {
+    in property <int> distance: 6;
+    in property <int> percent: 90;
+    in property <bool> enabled: true;
+    callback distance-committed(int);
+
+    private property <int> draft-distance: root.distance;
+    private property <float> slider-pos: 16 - clamp(root.distance, 0, 16);
+    private property <int> draft-percent: round((63 - clamp(root.draft-distance, 0, 16)) * 100 / 63);
+
+    changed distance => {
+        root.draft-distance = root.distance;
+        root.slider-pos = 16 - clamp(root.distance, 0, 16);
+    }
+
+    pop-commit-timer := Timer {
+        interval: 180ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.distance-committed(root.draft-distance);
+        }
+    }
+
+    height: 28px;
+    min-width: trigger.min-width;
+    preferred-width: self.min-width;
+    horizontal-stretch: 0;
+
+    trigger := ToolButton {
+        width: parent.width;
+        height: parent.height;
+        chip: true;
+        enabled: root.enabled;
+        right-inset: 22px;
+        text: root.percent + "%";
+        label: "Adjust visual similarity threshold";
+        clicked => {
+            if root.enabled {
+                root.draft-distance = root.distance;
+                root.slider-pos = 16 - clamp(root.distance, 0, 16);
+                pop.show();
+            }
+        }
+    }
+
+    Image {
+        x: parent.width - 16px;
+        y: 8px;
+        width: 12px;
+        height: 12px;
+        source: Icons.chevron;
+        colorize: root.enabled ? Theme.muted : Theme.disabled;
+    }
+
+    pop := PopupWindow {
+        x: root.width - 260px;
+        y: root.height + 4px;
+        width: 260px;
+        height: 112px;
+
+        Rectangle {
+            background: Theme.raised;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.control-border;
+
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    Text {
+                        text: "Similarity";
+                        color: Theme.secondary;
+                        font-size: 11px;
+                        font-weight: 600;
+                        horizontal-stretch: 1;
+                    }
+                    Text {
+                        text: root.draft-percent + "%";
+                        color: Theme.foreground;
+                        font-size: 12px;
+                        font-weight: 600;
+                    }
+                }
+
+                Slider {
+                    minimum: 0;
+                    maximum: 16;
+                    step: 1;
+                    value <=> root.slider-pos;
+                    accessible-label: "Live similarity threshold";
+                    changed(val) => {
+                        root.draft-distance = 16 - round(val);
+                        pop-commit-timer.restart();
+                    }
+                    released(val) => {
+                        pop-commit-timer.running = false;
+                        let d = 16 - round(val);
+                        root.draft-distance = d;
+                        root.slider-pos = 16 - d;
+                        root.distance-committed(d);
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 4px;
+                    ToolButton { text: "95%"; chip: true; active: root.draft-distance == 3; clicked => { pop-commit-timer.running = false; root.draft-distance = 3; root.slider-pos = 13; root.distance-committed(3); pop.close(); } }
+                    ToolButton { text: "90%"; chip: true; active: root.draft-distance == 6; clicked => { pop-commit-timer.running = false; root.draft-distance = 6; root.slider-pos = 10; root.distance-committed(6); pop.close(); } }
+                    ToolButton { text: "86%"; chip: true; active: root.draft-distance == 9; clicked => { pop-commit-timer.running = false; root.draft-distance = 9; root.slider-pos = 7; root.distance-committed(9); pop.close(); } }
+                    ToolButton { text: "79%"; chip: true; active: root.draft-distance == 13; clicked => { pop-commit-timer.running = false; root.draft-distance = 13; root.slider-pos = 3; root.distance-committed(13); pop.close(); } }
+                }
+            }
+        }
+    }
+}
+
 export component DuplicatesBar inherits Rectangle {
+    in property <int> mode-kind: 0; // 0 = Exact, 1 = Similar
     in property <int> group-count;
     in property <int> file-count;
     in property <string> reclaimable-label;
+    in property <string> scope-label;
+    in property <int> similar-distance: 6;
+    in property <int> similar-percent: 90;
     in property <bool> busy: false;
 
     callback select-preset(int);
-    callback rescan();
+    callback live-distance-changed(int);
+    callback open-options();
     callback exit-duplicates();
 
+    private property <bool> is-similar: root.mode-kind == 1;
     private property <bool> can-select: !root.busy && root.group-count > 0;
-    private property <bool> compact: root.width < 720px;
+    private property <bool> compact: root.width < 760px;
+    private property <bool> inline-slider: root.is-similar && root.width >= 960px;
+    private property <int> live-draft-distance: root.similar-distance;
+    private property <float> live-slider-pos: 16 - clamp(root.similar-distance, 0, 16);
+    private property <int> live-display-percent: round((63 - clamp(root.live-draft-distance, 0, 16)) * 100 / 63);
+
+    changed similar-distance => {
+        root.live-draft-distance = root.similar-distance;
+        root.live-slider-pos = 16 - clamp(root.similar-distance, 0, 16);
+    }
+
+    live-commit-timer := Timer {
+        interval: 180ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.live-distance-changed(root.live-draft-distance);
+        }
+    }
+
     private property <string> summary-text:
         root.group-count == 0
-            ? "No exact duplicates found"
-            : (root.group-count == 1 ? "1 duplicate group" : root.group-count + " duplicate groups")
+            ? (root.is-similar
+                ? "No similar matches at " + root.similar-percent + "%"
+                : "No exact duplicates found")
+                + (root.scope-label != "" ? " (" + root.scope-label + ")" : "")
+            : (root.group-count == 1
+                    ? (root.is-similar ? "1 similar group" : "1 duplicate group")
+                    : root.group-count + (root.is-similar ? " similar groups" : " duplicate groups"))
                 + " · "
                 + (root.file-count == 1 ? "1 file" : root.file-count + " files")
-                + (root.reclaimable-label != "" ? " · " + root.reclaimable-label : "");
+                + (root.reclaimable-label != "" ? " · " + root.reclaimable-label : "")
+                + (root.scope-label != "" ? " · " + root.scope-label : "");
 
     height: 40px;
     background: #1b1714;
@@ -184,35 +333,97 @@ export component DuplicatesBar inherits Rectangle {
             overflow: elide;
         }
 
+        // Live similarity control (inline on wide windows, popover on narrow windows)
+        if root.inline-slider: HorizontalLayout {
+            spacing: 6px;
+            horizontal-stretch: 0;
+            Text {
+                text: "Similarity";
+                color: Theme.muted;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+            Slider {
+                width: 96px;
+                minimum: 0;
+                maximum: 16;
+                step: 1;
+                enabled: !root.busy;
+                value <=> root.live-slider-pos;
+                accessible-label: "Live visual similarity threshold";
+                changed(val) => {
+                    root.live-draft-distance = 16 - round(val);
+                    live-commit-timer.restart();
+                }
+                released(val) => {
+                    live-commit-timer.running = false;
+                    let d = 16 - round(val);
+                    root.live-draft-distance = d;
+                    root.live-slider-pos = 16 - d;
+                    root.live-distance-changed(d);
+                }
+            }
+            Text {
+                width: 32px;
+                text: root.live-display-percent + "%";
+                color: #f0c27b;
+                font-size: 11px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+        }
+
+        if root.is-similar && !root.inline-slider: CompactSimilarityPopover {
+            distance: root.similar-distance;
+            percent: root.similar-percent;
+            enabled: !root.busy;
+            distance-committed(d) => { root.live-distance-changed(d); }
+        }
+
+        // Primary 1-click auto-select button
         ToolButton {
-            text: root.compact ? "Select copies" : "Select -1 / (1) / copy";
-            label: "Select copy-named duplicates";
+            text: root.is-similar
+                ? (root.compact ? "Keep best" : "Keep best quality")
+                : (root.compact ? "Select dups" : "Select duplicates");
+            label: root.is-similar
+                ? "Select lower-quality copies and keep the highest-quality file in each group"
+                : "Select all duplicates while keeping one original per group";
             chip: true;
             primary: root.can-select;
             enabled: root.can-select;
-            clicked => { root.select-preset(0); }
+            clicked => { root.select-preset(-1); }
         }
 
         PresetMenu {
-            text: "Auto-select…";
+            text: root.compact ? "More…" : "Auto-select…";
             label: "Auto-select duplicates";
             enabled: root.can-select;
-            model: [
-                "Copy-named (-1, (1), copy)",
+            model: root.is-similar ? [
+                "Keep highest quality",
+                "Keep largest file",
+                "Keep highest rated",
+                "Keep shortest name",
+                "Keep oldest / shallowest",
+                "Only copy-named (-1, (1), copy)",
+            ] : [
+                "Smart (prefer -1, (1), copy)",
+                "Only copy-named (-1, (1), copy)",
                 "Keep shortest name",
                 "Keep oldest / shallowest",
                 "Keep highest rated",
+                "Keep largest file",
             ];
             selected(index) => { root.select-preset(index); }
         }
 
         ToolButton {
-            icon: Icons.refresh;
-            icon-only: true;
+            icon: Icons.settings;
+            icon-only: root.compact;
+            text: "Options";
             chip: true;
-            label: "Rescan duplicates";
+            label: "Duplicate scan options and rescan";
             enabled: !root.busy;
-            clicked => { root.rescan(); }
+            clicked => { root.open-options(); }
         }
 
         ToolButton {

@@ -170,7 +170,26 @@ export component AppWindow inherits Window {
     in-out property <bool> select-mode: false;
     in property <int> selected-count: 0;
     in property <bool> duplicate-mode: false;
-    in property <bool> duplicate-scanning: false;
+    in property <int> duplicate-modal-phase: 0;
+    in property <int> duplicate-active-mode-kind: 0;
+    in property <int> duplicate-active-distance: 6;
+    in property <int> duplicate-active-percent: 90;
+    in-out property <int> duplicate-mode-kind: 0;
+    in-out property <int> duplicate-scope-kind: 0;
+    in property <bool> duplicate-scope-has-selection: false;
+    in property <bool> duplicate-scope-has-filter: false;
+    in property <int> duplicate-scope-selection-count: 0;
+    in property <int> duplicate-scope-filtered-count: 0;
+    in property <int> duplicate-scope-folder-count: 0;
+    in property <string> duplicate-scope-note;
+    in property <bool> duplicate-can-start: true;
+    in-out property <int> duplicate-similar-distance: 6;
+    in property <int> duplicate-similar-percent: 90;
+    in property <string> duplicate-similar-hint;
+    in-out property <bool> duplicate-ignore-raw-pairs: true;
+    in-out property <bool> duplicate-ignore-aspect-ratio: true;
+    in-out property <bool> duplicate-include-videos: false;
+    in property <bool> duplicate-ffmpeg-available: true;
     in property <string> duplicate-scan-stage;
     in property <int> duplicate-scan-completed: 0;
     in property <int> duplicate-scan-total: 0;
@@ -178,6 +197,11 @@ export component AppWindow inherits Window {
     in property <int> duplicate-group-count: 0;
     in property <int> duplicate-file-count: 0;
     in property <string> duplicate-reclaimable;
+    in property <string> duplicate-scope-label;
+    in property <string> duplicate-empty-hint;
+    in property <bool> duplicate-trash-confirm-open: false;
+    in property <int> duplicate-trash-confirm-groups: 0;
+    in property <int> duplicate-trash-confirm-files: 0;
 
     in property <int> organize-phase: 0;
     in property <int> organize-selected-count: 0;
@@ -237,9 +261,15 @@ export component AppWindow inherits Window {
     callback undo-organize-cancel();
 
     callback toggle-duplicate-mode();
-    callback duplicate-rescan();
+    callback duplicate-open-options();
+    callback duplicate-close-modal();
+    callback duplicate-config-changed();
+    callback duplicate-start-scan();
     callback duplicate-cancel-scan();
     callback duplicate-select-preset(int);
+    callback duplicate-live-distance-changed(int);
+    callback duplicate-trash-confirm();
+    callback duplicate-trash-cancel();
 
     callback layout-changed(int, float);
     callback request-thumbnails(float, float);
@@ -622,7 +652,26 @@ export component AppWindow inherits Window {
             select-mode <=> root.select-mode;
             selected-count: root.selected-count;
             duplicate-mode: root.duplicate-mode;
-            duplicate-scanning: root.duplicate-scanning;
+            duplicate-modal-phase: root.duplicate-modal-phase;
+            duplicate-active-mode-kind: root.duplicate-active-mode-kind;
+            duplicate-active-distance: root.duplicate-active-distance;
+            duplicate-active-percent: root.duplicate-active-percent;
+            duplicate-mode-kind <=> root.duplicate-mode-kind;
+            duplicate-scope-kind <=> root.duplicate-scope-kind;
+            duplicate-scope-has-selection: root.duplicate-scope-has-selection;
+            duplicate-scope-has-filter: root.duplicate-scope-has-filter;
+            duplicate-scope-selection-count: root.duplicate-scope-selection-count;
+            duplicate-scope-filtered-count: root.duplicate-scope-filtered-count;
+            duplicate-scope-folder-count: root.duplicate-scope-folder-count;
+            duplicate-scope-note: root.duplicate-scope-note;
+            duplicate-can-start: root.duplicate-can-start;
+            duplicate-similar-distance <=> root.duplicate-similar-distance;
+            duplicate-similar-percent: root.duplicate-similar-percent;
+            duplicate-similar-hint: root.duplicate-similar-hint;
+            duplicate-ignore-raw-pairs <=> root.duplicate-ignore-raw-pairs;
+            duplicate-ignore-aspect-ratio <=> root.duplicate-ignore-aspect-ratio;
+            duplicate-include-videos <=> root.duplicate-include-videos;
+            duplicate-ffmpeg-available: root.duplicate-ffmpeg-available;
             duplicate-scan-stage: root.duplicate-scan-stage;
             duplicate-scan-completed: root.duplicate-scan-completed;
             duplicate-scan-total: root.duplicate-scan-total;
@@ -630,6 +679,11 @@ export component AppWindow inherits Window {
             duplicate-group-count: root.duplicate-group-count;
             duplicate-file-count: root.duplicate-file-count;
             duplicate-reclaimable: root.duplicate-reclaimable;
+            duplicate-scope-label: root.duplicate-scope-label;
+            duplicate-empty-hint: root.duplicate-empty-hint;
+            duplicate-trash-confirm-open: root.duplicate-trash-confirm-open;
+            duplicate-trash-confirm-groups: root.duplicate-trash-confirm-groups;
+            duplicate-trash-confirm-files: root.duplicate-trash-confirm-files;
             organize-phase: root.organize-phase;
             organize-selected-count: root.organize-selected-count;
             organize-action-mode <=> root.organize-action-mode;
@@ -683,9 +737,15 @@ export component AppWindow inherits Window {
             undo-organize-confirm => { root.undo-organize-confirm(); }
             undo-organize-cancel => { root.undo-organize-cancel(); }
             toggle-duplicate-mode => { root.toggle-duplicate-mode(); }
-            duplicate-rescan => { root.duplicate-rescan(); }
+            duplicate-open-options => { root.duplicate-open-options(); }
+            duplicate-close-modal => { root.duplicate-close-modal(); }
+            duplicate-config-changed => { root.duplicate-config-changed(); }
+            duplicate-start-scan => { root.duplicate-start-scan(); }
             duplicate-cancel-scan => { root.duplicate-cancel-scan(); }
             duplicate-select-preset(preset) => { root.duplicate-select-preset(preset); }
+            duplicate-live-distance-changed(dist) => { root.duplicate-live-distance-changed(dist); }
+            duplicate-trash-confirm => { root.duplicate-trash-confirm(); }
+            duplicate-trash-cancel => { root.duplicate-trash-cancel(); }
             layout-changed(columns, height) => { root.layout-changed(columns, height); }
             request-thumbnails(y, h) => { root.request-thumbnails(y, h); }
             action(name) => { root.action(name); }

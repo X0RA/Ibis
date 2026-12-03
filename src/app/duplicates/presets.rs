@@ -1,5 +1,8 @@
-use super::DuplicateGroup;
-use crate::app::library::records as catalog;
+use super::{DuplicateGroup, DuplicateModeKind, phash};
+use crate::{
+    app::library::records as catalog,
+    media::{ImageEntry, decoder::is_raw},
+};
 use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
@@ -9,20 +12,69 @@ use std::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DuplicateSelectPreset {
-    CopyNamed,
+    /// Exact mode 1-click default: keep 1 per group, protecting rated files and preferring
+    /// to select `-1` / `(1)` / `copy` duplicates first with deterministic fallback.
+    SmartExact,
+    /// Similar mode 1-click default: keep highest quality (resolution, RAW/lossless, EXIF, size, rating).
+    KeepHighestQuality,
+    /// Only select copy-named files (`-1`, `(1)`, `copy`), leaving groups without copy names untouched.
+    CopyNamedOnly,
+    KeepLargestFile,
     KeepShortestName,
     KeepOldestOrShallowest,
     KeepHighestRated,
 }
 
 impl DuplicateSelectPreset {
-    pub fn from_index(index: i32) -> Option<Self> {
-        match index {
-            0 => Some(Self::CopyNamed),
-            1 => Some(Self::KeepShortestName),
-            2 => Some(Self::KeepOldestOrShallowest),
-            3 => Some(Self::KeepHighestRated),
-            _ => None,
+    /// Mode-aware dropdown index mapping matching `DuplicatesBar`'s `PresetMenu`.
+    pub fn from_menu_index(mode: DuplicateModeKind, index: i32) -> Option<Self> {
+        match mode {
+            DuplicateModeKind::Exact => match index {
+                0 => Some(Self::SmartExact),
+                1 => Some(Self::CopyNamedOnly),
+                2 => Some(Self::KeepShortestName),
+                3 => Some(Self::KeepOldestOrShallowest),
+                4 => Some(Self::KeepHighestRated),
+                5 => Some(Self::KeepLargestFile),
+                _ => None,
+            },
+            DuplicateModeKind::Similar => match index {
+                0 => Some(Self::KeepHighestQuality),
+                1 => Some(Self::KeepLargestFile),
+                2 => Some(Self::KeepHighestRated),
+                3 => Some(Self::KeepShortestName),
+                4 => Some(Self::KeepOldestOrShallowest),
+                5 => Some(Self::CopyNamedOnly),
+                _ => None,
+            },
+        }
+    }
+
+    pub fn primary_for(mode: DuplicateModeKind) -> Self {
+        match mode {
+            DuplicateModeKind::Exact => Self::SmartExact,
+            DuplicateModeKind::Similar => Self::KeepHighestQuality,
+        }
+    }
+}
+
+/// Read-only catalog context used by quality and pair-aware presets.
+pub struct PresetContext<'a> {
+    pub edits: &'a HashMap<PathBuf, catalog::Edit>,
+    pub entries: &'a HashMap<PathBuf, &'a ImageEntry>,
+    pub pairs: &'a HashMap<PathBuf, PathBuf>,
+}
+
+impl<'a> PresetContext<'a> {
+    pub fn empty(
+        edits: &'a HashMap<PathBuf, catalog::Edit>,
+        entries: &'a HashMap<PathBuf, &'a ImageEntry>,
+        pairs: &'a HashMap<PathBuf, PathBuf>,
+    ) -> Self {
+        Self {
+            edits,
+            entries,
+            pairs,
         }
     }
 }
@@ -34,10 +86,6 @@ pub struct CopySuffixMatch {
     pub requires_base_match: bool,
 }
 
-/// Scan `paths` for exact byte-for-byte duplicate files using a 3-stage pipeline:
-/// 1. Group by file size (skipping non-files and 0-byte files).
-/// 2. Compute a partial SHA-256 hash (first, middle, and last 64 KiB) for size collisions.
-/// 3. Stream a full SHA-256 hash only for partial-hash collisions.
 pub(super) fn filename_len(path: &Path) -> usize {
     path.file_name()
         .map(|name| name.to_string_lossy().chars().count())
@@ -206,18 +254,23 @@ pub fn match_copy_suffix(stem: &str) -> Option<CopySuffixMatch> {
 
         // 4. Dash/underscore numeric suffix (requires base-stem verification in group):
         //    "IMG_1234-1", "IMG_1234_1", "IMG_1234 - 1"
-        let trimmed = before_digits.trim_end_matches(' ');
-        if let Some(stripped) = trimmed
-            .strip_suffix('-')
-            .or_else(|| trimmed.strip_suffix('_'))
-        {
-            let base = stripped.trim_end_matches(' ');
-            if !base.is_empty() {
-                return Some(CopySuffixMatch {
-                    base_stem: base.to_string(),
-                    rank,
-                    requires_base_match: true,
-                });
+        //    Exclude leading-zero or 3+ digit counters (e.g. camera sequence numbers like
+        //    "IMG_1234" vs "IMG_1235" or "DSC_0001" vs "DSC_0002") so burst frames aren't
+        //    misclassified as copy-named duplicates.
+        if !digits.starts_with('0') && rank <= 99 {
+            let trimmed = before_digits.trim_end_matches(' ');
+            if let Some(stripped) = trimmed
+                .strip_suffix('-')
+                .or_else(|| trimmed.strip_suffix('_'))
+            {
+                let base = stripped.trim_end_matches(' ');
+                if !base.is_empty() {
+                    return Some(CopySuffixMatch {
+                        base_stem: base.to_string(),
+                        rank,
+                        requires_base_match: true,
+                    });
+                }
             }
         }
     }
@@ -232,10 +285,6 @@ pub fn parse_copy_suffix(stem: &str) -> Option<(String, u32)> {
 }
 
 /// Returns true if `path` looks like a copy-named duplicate within `group_paths`.
-///
-/// High-confidence suffixes (`(1)`, `copy`, `- Copy (2)`) always return true; dash/underscore
-/// numeric suffixes (`-1`, `_1`, ` - 1`) only return true if another path in the same group has
-/// the matching base stem (case-insensitive) or a strictly lower copy suffix rank for that base.
 pub fn is_copy_named_in_group(path: &Path, group_paths: &[PathBuf]) -> bool {
     let Some(stem) = file_stem_str(path) else {
         return false;
@@ -267,6 +316,197 @@ pub fn is_copy_named_in_group(path: &Path, group_paths: &[PathBuf]) -> bool {
     })
 }
 
+fn format_quality_tier(entry: Option<&ImageEntry>) -> u8 {
+    let Some(e) = entry else {
+        return 2;
+    };
+    if is_raw(&e.format) {
+        return 0;
+    }
+    match e.format.as_str() {
+        "TIFF" | "TIF" | "PNG" | "BMP" | "EXR" | "HDR" | "PNM" | "PPM" | "PGM" => 1,
+        _ => 2,
+    }
+}
+
+fn exif_richness_tier(entry: Option<&ImageEntry>) -> u8 {
+    let Some(e) = entry else {
+        return 2;
+    };
+    let has_camera = e
+        .metadata
+        .get("Model")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
+        || e.metadata
+            .get("Make")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+    let has_capture_date = e.date.is_some()
+        && matches!(
+            e.source,
+            "EXIF capture date" | "EXIF digitized date" | "EXIF date"
+        );
+    match (has_camera, has_capture_date) {
+        (true, true) => 0,
+        (true, false) | (false, true) => 1,
+        (false, false) => 2,
+    }
+}
+
+fn pixel_count(entry: Option<&ImageEntry>) -> u64 {
+    let Some(e) = entry else {
+        return 0;
+    };
+    phash::display_dimensions_with_video_rotation(e)
+        .map_or(0, |(w, h)| u64::from(w).saturating_mul(u64::from(h)))
+}
+
+fn video_duration_ms(entry: Option<&ImageEntry>) -> u64 {
+    let Some(e) = entry else {
+        return 0;
+    };
+    e.metadata
+        .get("Duration")
+        .and_then(|v| v.as_f64())
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .map_or(0, |d| (d * 1000.0).round() as u64)
+}
+
+fn rating_info(edits: &HashMap<PathBuf, catalog::Edit>, path: &Path) -> (bool, i32) {
+    edits.get(path).map_or((false, 0), |e| {
+        (e.rejected, if e.rejected { -1 } else { e.rating })
+    })
+}
+
+/// Deterministic, transitive "best quality" keeper picker used by both `KeepHighestQuality`
+/// and the `"Best"` badge in Similar mode.
+pub fn recommended_quality_keeper<'a>(
+    group: &'a DuplicateGroup,
+    ctx: &PresetContext<'_>,
+) -> Option<&'a PathBuf> {
+    if group.paths.is_empty() {
+        return None;
+    }
+
+    // Step 1: Restrict to non-rejected items whenever at least one non-rejected copy exists.
+    let non_rejected: Vec<&PathBuf> = group
+        .paths
+        .iter()
+        .filter(|p| !rating_info(ctx.edits, p).0)
+        .collect();
+    let pool: Vec<&PathBuf> = if non_rejected.is_empty() {
+        group.paths.iter().collect()
+    } else {
+        non_rejected
+    };
+
+    // Step 2: Transitive resolution shortlist — keep candidates within 2% of the group's max pixels.
+    let max_px = pool
+        .iter()
+        .map(|p| pixel_count(ctx.entries.get(*p).copied()))
+        .max()
+        .unwrap_or(0);
+    let shortlisted: Vec<&PathBuf> = if max_px > 0 {
+        pool.into_iter()
+            .filter(|p| {
+                let px = pixel_count(ctx.entries.get(*p).copied());
+                u128::from(px).saturating_mul(100) >= u128::from(max_px).saturating_mul(98)
+            })
+            .collect()
+    } else {
+        pool
+    };
+
+    let is_video_group = shortlisted
+        .iter()
+        .any(|p| ctx.entries.get(*p).is_some_and(|e| e.video));
+
+    shortlisted.into_iter().min_by(|a, b| {
+        let ea = ctx.entries.get(*a).copied();
+        let eb = ctx.entries.get(*b).copied();
+        let size_a = group.file_size(a);
+        let size_b = group.file_size(b);
+        let (_, rate_a) = rating_info(ctx.edits, a);
+        let (_, rate_b) = rating_info(ctx.edits, b);
+        let copy_a = is_copy_named_in_group(a, &group.paths);
+        let copy_b = is_copy_named_in_group(b, &group.paths);
+
+        if is_video_group {
+            Reverse(size_a)
+                .cmp(&Reverse(size_b))
+                .then_with(|| Reverse(video_duration_ms(ea)).cmp(&Reverse(video_duration_ms(eb))))
+                .then_with(|| Reverse(rate_a).cmp(&Reverse(rate_b)))
+                .then_with(|| copy_a.cmp(&copy_b))
+                .then_with(|| path_depth(a).cmp(&path_depth(b)))
+                .then_with(|| filename_len(a).cmp(&filename_len(b)))
+                .then_with(|| a.cmp(b))
+        } else {
+            format_quality_tier(ea)
+                .cmp(&format_quality_tier(eb))
+                .then_with(|| exif_richness_tier(ea).cmp(&exif_richness_tier(eb)))
+                .then_with(|| Reverse(size_a).cmp(&Reverse(size_b)))
+                .then_with(|| Reverse(rate_a).cmp(&Reverse(rate_b)))
+                .then_with(|| copy_a.cmp(&copy_b))
+                .then_with(|| path_depth(a).cmp(&path_depth(b)))
+                .then_with(|| filename_len(a).cmp(&filename_len(b)))
+                .then_with(|| a.cmp(b))
+        }
+    })
+}
+
+/// Deterministic `SmartExact` keeper picker: protects rated/non-rejected files first, then
+/// prefers keeping non-copy-named originals, then prefers keeping files in directories that
+/// already hold an earlier chosen paired partner, then shallowest / shortest / oldest / path.
+pub fn recommended_exact_keeper<'a>(
+    group: &'a DuplicateGroup,
+    ctx: &PresetContext<'_>,
+    kept_partner_dirs: &HashSet<&Path>,
+) -> Option<&'a PathBuf> {
+    group.paths.iter().min_by(|a, b| {
+        let (rej_a, rate_a) = rating_info(ctx.edits, a);
+        let (rej_b, rate_b) = rating_info(ctx.edits, b);
+        let copy_a = is_copy_named_in_group(a, &group.paths);
+        let copy_b = is_copy_named_in_group(b, &group.paths);
+        let pair_kept_a = ctx
+            .pairs
+            .get(*a)
+            .and_then(|partner| partner.parent())
+            .is_some_and(|dir| kept_partner_dirs.contains(dir));
+        let pair_kept_b = ctx
+            .pairs
+            .get(*b)
+            .and_then(|partner| partner.parent())
+            .is_some_and(|dir| kept_partner_dirs.contains(dir));
+        let mtime_a = fs::metadata(a).and_then(|m| m.modified()).ok();
+        let mtime_b = fs::metadata(b).and_then(|m| m.modified()).ok();
+
+        rej_a
+            .cmp(&rej_b)
+            .then_with(|| Reverse(rate_a).cmp(&Reverse(rate_b)))
+            .then_with(|| copy_a.cmp(&copy_b))
+            .then_with(|| Reverse(pair_kept_a).cmp(&Reverse(pair_kept_b)))
+            .then_with(|| path_depth(a).cmp(&path_depth(b)))
+            .then_with(|| filename_len(a).cmp(&filename_len(b)))
+            .then_with(|| mtime_a.is_none().cmp(&mtime_b.is_none()))
+            .then_with(|| mtime_a.cmp(&mtime_b))
+            .then_with(|| a.cmp(b))
+    })
+}
+
+/// Recommended keeper for a group in the active mode (used for the `"Best"` badge and
+/// split-group safety fallback).
+pub fn recommended_keeper<'a>(
+    mode: DuplicateModeKind,
+    group: &'a DuplicateGroup,
+    ctx: &PresetContext<'_>,
+) -> Option<&'a PathBuf> {
+    match mode {
+        DuplicateModeKind::Exact => recommended_exact_keeper(group, ctx, &HashSet::new()),
+        DuplicateModeKind::Similar => recommended_quality_keeper(group, ctx),
+    }
+}
+
 /// Select duplicate paths to remove according to `preset`.
 ///
 /// Hard invariant: never selects all files in any group — at least 1 file in every group
@@ -274,9 +514,10 @@ pub fn is_copy_named_in_group(path: &Path, group_paths: &[PathBuf]) -> bool {
 pub fn select_by_preset(
     groups: &[DuplicateGroup],
     preset: DuplicateSelectPreset,
-    edits: &HashMap<PathBuf, catalog::Edit>,
+    ctx: &PresetContext<'_>,
 ) -> HashSet<PathBuf> {
     let mut selected = HashSet::new();
+    let mut kept_partner_dirs: HashSet<&Path> = HashSet::new();
 
     for group in groups {
         if group.paths.len() < 2 {
@@ -284,7 +525,30 @@ pub fn select_by_preset(
         }
 
         match preset {
-            DuplicateSelectPreset::CopyNamed => {
+            DuplicateSelectPreset::SmartExact => {
+                if let Some(keeper) = recommended_exact_keeper(group, ctx, &kept_partner_dirs) {
+                    if let Some(dir) = keeper.parent() {
+                        kept_partner_dirs.insert(dir);
+                    }
+                    for path in &group.paths {
+                        if path != keeper {
+                            selected.insert(path.clone());
+                        }
+                    }
+                }
+            }
+
+            DuplicateSelectPreset::KeepHighestQuality => {
+                if let Some(keeper) = recommended_quality_keeper(group, ctx) {
+                    for path in &group.paths {
+                        if path != keeper {
+                            selected.insert(path.clone());
+                        }
+                    }
+                }
+            }
+
+            DuplicateSelectPreset::CopyNamedOnly => {
                 let copy_named: Vec<&PathBuf> = group
                     .paths
                     .iter()
@@ -300,7 +564,6 @@ pub fn select_by_preset(
                         selected.insert(path.clone());
                     }
                 } else {
-                    // Guardrail: every file matched copy-named, so keep the best 1 unselected.
                     let keeper = group
                         .paths
                         .iter()
@@ -316,6 +579,30 @@ pub fn select_by_preset(
                         if path != keeper {
                             selected.insert(path.clone());
                         }
+                    }
+                }
+            }
+
+            DuplicateSelectPreset::KeepLargestFile => {
+                let keeper = group
+                    .paths
+                    .iter()
+                    .min_by(|a, b| {
+                        Reverse(group.file_size(a))
+                            .cmp(&Reverse(group.file_size(b)))
+                            .then_with(|| {
+                                is_copy_named_in_group(a, &group.paths)
+                                    .cmp(&is_copy_named_in_group(b, &group.paths))
+                            })
+                            .then_with(|| path_depth(a).cmp(&path_depth(b)))
+                            .then_with(|| filename_len(a).cmp(&filename_len(b)))
+                            .then_with(|| a.cmp(b))
+                    })
+                    .expect("group has at least 2 paths");
+
+                for path in &group.paths {
+                    if path != keeper {
+                        selected.insert(path.clone());
                     }
                 }
             }
@@ -371,12 +658,8 @@ pub fn select_by_preset(
                     .paths
                     .iter()
                     .min_by(|a, b| {
-                        let a_score = edits
-                            .get(*a)
-                            .map_or(0, |e| if e.rejected { -1 } else { e.rating });
-                        let b_score = edits
-                            .get(*b)
-                            .map_or(0, |e| if e.rejected { -1 } else { e.rating });
+                        let (_, a_score) = rating_info(ctx.edits, a);
+                        let (_, b_score) = rating_info(ctx.edits, b);
                         Reverse(a_score)
                             .cmp(&Reverse(b_score))
                             .then_with(|| {

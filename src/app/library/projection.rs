@@ -108,31 +108,115 @@ pub fn models(w: &AppWindow, s: &mut State) {
         .map(|(i, e)| (e.path.clone(), i))
         .collect();
     let root_folder = PathBuf::from(w.get_folder().as_str());
-    let dup_meta: std::collections::HashMap<PathBuf, (usize, String, i32, bool)> =
-        if s.duplicate_mode {
-            s.duplicate_report
-                .as_ref()
-                .map(|report| {
-                    let mut map = std::collections::HashMap::new();
-                    for g in &report.groups {
-                        let label = format!(
+    let dup_meta: std::collections::HashMap<PathBuf, (usize, String, i32, String, String)> = if s
+        .duplicate_mode
+    {
+        s.duplicate_report
+            .as_ref()
+            .map(|report| {
+                let entry_map: std::collections::HashMap<PathBuf, &ImageEntry> =
+                    s.all.iter().map(|e| (e.path.clone(), e)).collect();
+                let preset_ctx = duplicates::PresetContext::empty(&s.edits, &entry_map, &s.pairs);
+                let mut map = std::collections::HashMap::new();
+                for g in &report.groups {
+                    let label = if report.mode == duplicates::DuplicateModeKind::Exact {
+                        format!(
                             "Group {} · {} each ({} reclaimable)",
                             g.id,
                             duplicates::format_bytes(g.size),
                             duplicates::format_bytes(g.reclaimable_bytes())
-                        );
-                        let count = g.paths.len() as i32;
-                        for p in &g.paths {
-                            let is_copy = duplicates::is_copy_named_in_group(p, &g.paths);
-                            map.insert(p.clone(), (g.id, label.clone(), count, is_copy));
+                        )
+                    } else if g.exact {
+                        format!(
+                            "Group {} · Identical · {} each ({} reclaimable)",
+                            g.id,
+                            duplicates::format_bytes(g.size),
+                            duplicates::format_bytes(g.reclaimable_bytes())
+                        )
+                    } else {
+                        let reclaim = g.reclaimable_bytes();
+                        if reclaim > 0 {
+                            format!(
+                                "Group {} · {}% visual match · ~{} reclaimable",
+                                g.id,
+                                g.min_similarity_pct,
+                                duplicates::format_bytes(reclaim)
+                            )
+                        } else {
+                            format!("Group {} · {}% visual match", g.id, g.min_similarity_pct)
                         }
+                    };
+
+                    let count = g.paths.len() as i32;
+                    let best_keeper = if report.mode == duplicates::DuplicateModeKind::Similar {
+                        duplicates::recommended_quality_keeper(g, &preset_ctx).cloned()
+                    } else {
+                        None
+                    };
+
+                    let distinct_parents: std::collections::HashSet<Option<&std::path::Path>> =
+                        g.paths.iter().map(|p| p.parent()).collect();
+                    let spans_folders = distinct_parents.len() > 1;
+
+                    for p in &g.paths {
+                        let rel_parent = p
+                            .parent()
+                            .and_then(|dir| dir.strip_prefix(&root_folder).ok())
+                            .map(|dir| dir.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+
+                        let (subtitle, badge) =
+                            if report.mode == duplicates::DuplicateModeKind::Exact {
+                                let badge = if duplicates::is_copy_named_in_group(p, &g.paths) {
+                                    "Copy".to_string()
+                                } else {
+                                    String::new()
+                                };
+                                (rel_parent, badge)
+                            } else {
+                                let dims_text = entry_map
+                                    .get(p)
+                                    .and_then(|e| {
+                                        duplicates::phash::display_dimensions_with_video_rotation(e)
+                                    })
+                                    .map(|(w, h)| format!("{w}×{h}"))
+                                    .unwrap_or_default();
+                                let size_text = duplicates::format_bytes(g.file_size(p));
+                                let metrics = if dims_text.is_empty() {
+                                    size_text
+                                } else {
+                                    format!("{dims_text} · {size_text}")
+                                };
+                                let subtitle = if spans_folders && !rel_parent.is_empty() {
+                                    let short_dir = p
+                                        .parent()
+                                        .and_then(|d| d.file_name())
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .filter(|n| !n.is_empty())
+                                        .unwrap_or(rel_parent);
+                                    format!("{short_dir} · {metrics}")
+                                } else {
+                                    metrics
+                                };
+                                let badge = if best_keeper.as_ref() == Some(p) {
+                                    "Best".to_string()
+                                } else if duplicates::is_copy_named_in_group(p, &g.paths) {
+                                    "Copy".to_string()
+                                } else {
+                                    String::new()
+                                };
+                                (subtitle, badge)
+                            };
+
+                        map.insert(p.clone(), (g.id, label.clone(), count, subtitle, badge));
                     }
-                    map
-                })
-                .unwrap_or_default()
-        } else {
-            std::collections::HashMap::new()
-        };
+                }
+                map
+            })
+            .unwrap_or_default()
+    } else {
+        std::collections::HashMap::new()
+    };
     let mut counts = std::collections::HashMap::<String, i32>::new();
     if !s.duplicate_mode {
         for entry in &s.entries {
@@ -149,7 +233,7 @@ pub fn models(w: &AppWindow, s: &mut State) {
         let (group_key, group_label, group_count) = if s.duplicate_mode {
             dup_meta
                 .get(&s.entries[i].path)
-                .map(|(id, label, count, _)| (format!("dup-{id}"), label.clone(), *count))
+                .map(|(id, label, count, _, _)| (format!("dup-{id}"), label.clone(), *count))
                 .unwrap_or_else(|| (String::new(), String::new(), 0))
         } else {
             let g = group(&s.entries[i], w.get_group_mode());
@@ -167,7 +251,7 @@ pub fn models(w: &AppWindow, s: &mut State) {
             let entry_key = if s.duplicate_mode {
                 dup_meta
                     .get(&s.entries[i].path)
-                    .map(|(id, _, _, _)| format!("dup-{id}"))
+                    .map(|(id, _, _, _, _)| format!("dup-{id}"))
                     .unwrap_or_default()
             } else {
                 self::group(&s.entries[i], w.get_group_mode())
@@ -177,17 +261,13 @@ pub fn models(w: &AppWindow, s: &mut State) {
             }
             let e = &s.entries[i];
             let edit = s.edits.get(&e.path).cloned().unwrap_or_default();
-            let (subtitle, copy_badge) = if s.duplicate_mode {
-                let rel_parent = e
-                    .path
-                    .parent()
-                    .and_then(|p| p.strip_prefix(&root_folder).ok())
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let is_copy = dup_meta.get(&e.path).is_some_and(|(_, _, _, c)| *c);
-                (rel_parent, is_copy)
+            let (subtitle, badge_text) = if s.duplicate_mode {
+                dup_meta
+                    .get(&e.path)
+                    .map(|(_, _, _, sub, badge)| (sub.clone(), badge.clone()))
+                    .unwrap_or_default()
             } else {
-                (String::new(), false)
+                (String::new(), String::new())
             };
             rows.push(ImageRow {
                 path: e.path.to_string_lossy().as_ref().into(),
@@ -224,7 +304,7 @@ pub fn models(w: &AppWindow, s: &mut State) {
                 paired: !s.duplicate_mode && s.filter.pair && s.pairs.contains_key(&e.path),
                 checked: s.selection.is_selected(&e.path),
                 subtitle: subtitle.into(),
-                copy_badge,
+                badge_text: badge_text.into(),
                 thumbnail: s
                     .thumbs
                     .get(&e.path)
@@ -283,31 +363,66 @@ pub fn models(w: &AppWindow, s: &mut State) {
     if let Some(ref report) = s.duplicate_report
         && s.duplicate_mode
     {
+        let is_similar = report.mode == duplicates::DuplicateModeKind::Similar;
+        w.set_duplicate_active_mode_kind(if is_similar { 1 } else { 0 });
+        let active_dist = s
+            .duplicate_similar_options
+            .max_distance
+            .min(duplicates::phash::MAX_SIMILAR_DISTANCE);
+        w.set_duplicate_active_distance(active_dist as i32);
+        w.set_duplicate_active_percent(duplicates::phash::similarity_percent(active_dist) as i32);
         w.set_duplicate_group_count(report.groups.len() as i32);
         w.set_duplicate_file_count(report.total_duplicate_files() as i32);
         let reclaimable = report.total_reclaimable_bytes();
         w.set_duplicate_reclaimable(
             if reclaimable > 0 {
-                format!("{} reclaimable", duplicates::format_bytes(reclaimable))
+                if is_similar {
+                    format!("~{} reclaimable", duplicates::format_bytes(reclaimable))
+                } else {
+                    format!("{} reclaimable", duplicates::format_bytes(reclaimable))
+                }
             } else {
                 String::new()
             }
             .into(),
         );
+        let scope_label = match s.duplicate_scope_kind {
+            duplicates::ScanScopeKind::Selection => {
+                format!("from {} selected", report.scanned_files)
+            }
+            duplicates::ScanScopeKind::Filtered => {
+                format!("from {} filtered", report.scanned_files)
+            }
+            duplicates::ScanScopeKind::EntireFolder => String::new(),
+        };
+        w.set_duplicate_scope_label(scope_label.into());
+        w.set_duplicate_empty_hint(s.duplicate_empty_hint.as_str().into());
     } else {
         w.set_duplicate_group_count(0);
         w.set_duplicate_file_count(0);
         w.set_duplicate_reclaimable("".into());
+        w.set_duplicate_scope_label("".into());
+        w.set_duplicate_empty_hint("".into());
     }
     super::filter::sync_filter_badges(w, s);
     if !w.get_folder().is_empty() {
         if s.duplicate_mode {
             let group_count = s.duplicate_report.as_ref().map_or(0, |r| r.groups.len());
+            let kind = if s
+                .duplicate_report
+                .as_ref()
+                .is_some_and(|r| r.mode == duplicates::DuplicateModeKind::Similar)
+            {
+                "similar items"
+            } else {
+                "duplicates"
+            };
             w.set_status(
                 format!(
-                    "{} duplicates in {} groups · {} files in folder",
+                    "{} {kind} in {} {} · {} files in folder",
                     s.entries.len(),
                     group_count,
+                    if group_count == 1 { "group" } else { "groups" },
                     s.all.len()
                 )
                 .into(),
@@ -531,7 +646,13 @@ pub(super) fn wire_layout_and_thumbnails(w: &AppWindow, state: &Arc<Mutex<State>
                 s.row_height = height;
                 models(&w, &mut s);
                 drop(s);
-                if !w.get_viewer_open() && w.get_active_page() == PAGE_LIBRARY {
+                if !w.get_viewer_open()
+                    && w.get_active_page() == PAGE_LIBRARY
+                    && w.get_duplicate_modal_phase() == 0
+                    && !w.get_duplicate_trash_confirm_open()
+                    && w.get_organize_phase() == 0
+                    && !w.get_undo_confirm_open()
+                {
                     w.invoke_focus_library();
                 }
             }

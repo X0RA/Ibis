@@ -198,6 +198,14 @@ impl Filter {
         Ok(())
     }
 
+    pub fn has_active_filters(&self) -> bool {
+        self.show_photos
+            || self.show_videos
+            || self.show_raw
+            || !self.search.trim().is_empty()
+            || self.drawer_filter_count() > 0
+    }
+
     pub fn drawer_filter_count(&self) -> i32 {
         let mut count = 0;
         if self.rating_mode == 2 || (1..=5).contains(&self.rating) {

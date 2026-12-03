@@ -149,6 +149,7 @@ pub(super) fn wire_selection(w: &crate::app::AppWindow, ctx: &super::LibraryCtx)
             let mut s = s.lock().unwrap();
             if s.duplicate_mode {
                 s.selection.clear();
+                s.duplicate_last_preset = None;
             } else {
                 s.selection.exit();
             }
@@ -172,6 +173,9 @@ pub(super) fn wire_selection(w: &crate::app::AppWindow, ctx: &super::LibraryCtx)
                 shift,
                 focused.as_deref(),
             );
+            if s.duplicate_mode {
+                s.duplicate_last_preset = None;
+            }
             super::projection::sync_selection_rows(&w, &s);
         });
     }
@@ -186,6 +190,9 @@ pub(super) fn wire_selection(w: &crate::app::AppWindow, ctx: &super::LibraryCtx)
             }
             let visible: Vec<PathBuf> = s.entries.iter().map(|e| e.path.clone()).collect();
             s.selection.select_all(&visible);
+            if s.duplicate_mode {
+                s.duplicate_last_preset = None;
+            }
             super::projection::sync_selection_rows(&w, &s);
         });
     }
@@ -196,6 +203,9 @@ pub(super) fn wire_selection(w: &crate::app::AppWindow, ctx: &super::LibraryCtx)
             let Some(w) = weak.upgrade() else { return };
             let mut s = s.lock().unwrap();
             s.selection.clear();
+            if s.duplicate_mode {
+                s.duplicate_last_preset = None;
+            }
             super::projection::sync_selection_rows(&w, &s);
         });
     }
@@ -207,6 +217,9 @@ pub(super) fn wire_selection(w: &crate::app::AppWindow, ctx: &super::LibraryCtx)
             let mut s = s.lock().unwrap();
             let visible: Vec<PathBuf> = s.entries.iter().map(|e| e.path.clone()).collect();
             s.selection.invert(&visible);
+            if s.duplicate_mode {
+                s.duplicate_last_preset = None;
+            }
             super::projection::sync_selection_rows(&w, &s);
         });
     }
@@ -222,7 +235,7 @@ pub(super) fn wire_selection(w: &crate::app::AppWindow, ctx: &super::LibraryCtx)
                 w.set_action_status("File operation in progress…".into());
                 return;
             }
-            let (entries, prev_index, changed_in_dup) = {
+            let (entries, prev_index, changed_in_dup, nuke_groups, nuke_files) = {
                 let mut s = s.lock().unwrap();
                 let visible: Vec<PathBuf> = s.entries.iter().map(|e| e.path.clone()).collect();
                 let ordered = s.selection.ordered_selected(&visible);
@@ -230,14 +243,18 @@ pub(super) fn wire_selection(w: &crate::app::AppWindow, ctx: &super::LibraryCtx)
                     let State {
                         ref all,
                         ref mut duplicate_report,
+                        ref mut duplicate_similar_index,
                         ..
                     } = *s;
                     if let Some(report) = duplicate_report {
-                        let changed = report.find_changed_paths(&ordered);
+                        let changed = report.find_changed_paths_in_affected_groups(&ordered);
                         if !changed.is_empty() {
                             let existing: std::collections::HashSet<&std::path::Path> =
                                 all.iter().map(|e| e.path.as_path()).collect();
                             report.prune_stale_or_removed(&existing);
+                            if let Some(idx) = duplicate_similar_index {
+                                idx.invalidate_stale(&existing);
+                            }
                             changed.len()
                         } else {
                             0
@@ -250,8 +267,15 @@ pub(super) fn wire_selection(w: &crate::app::AppWindow, ctx: &super::LibraryCtx)
                 };
                 if changed_count > 0 {
                     project_with_selection(&w, &mut s, None, None);
-                    (Vec::new(), None, changed_count)
+                    (Vec::new(), None, changed_count, 0, 0)
                 } else {
+                    let (nuke_groups, nuke_files) = if s.duplicate_mode {
+                        s.duplicate_report
+                            .as_ref()
+                            .map_or((0, 0), |r| r.groups_losing_all_files(&s.selection.selected))
+                    } else {
+                        (0, 0)
+                    };
                     let map: std::collections::HashMap<&std::path::Path, &ImageEntry> =
                         s.entries.iter().map(|e| (e.path.as_path(), e)).collect();
                     let entries: Vec<ImageEntry> = ordered
@@ -262,14 +286,116 @@ pub(super) fn wire_selection(w: &crate::app::AppWindow, ctx: &super::LibraryCtx)
                         .first()
                         .and_then(|p| s.positions.get(p).copied())
                         .or_else(|| usize::try_from(w.get_library_selection()).ok());
-                    (entries, first_idx, 0)
+                    if nuke_groups > 0 && !entries.is_empty() {
+                        let affected_snaps = s
+                            .duplicate_report
+                            .as_ref()
+                            .map(|r| r.affected_group_snapshots(&ordered))
+                            .unwrap_or_default();
+                        s.pending_dup_trash_confirm = Some(crate::app::state::PendingDupTrashConfirm {
+                            entries: entries.clone(),
+                            prev_index: first_idx,
+                            affected_snapshots: affected_snaps,
+                        });
+                    }
+                    (entries, first_idx, 0, nuke_groups, nuke_files)
                 }
             };
             if changed_in_dup > 0 {
                 notice(
                     &w,
                     Err(format!(
-                        "{changed_in_dup} selected {} changed since duplicate scan — review updated groups before trashing",
+                        "{changed_in_dup} {} changed since duplicate scan — review updated groups before trashing",
+                        if changed_in_dup == 1 { "file" } else { "files" }
+                    )),
+                );
+                return;
+            }
+            if entries.is_empty() {
+                return;
+            }
+            if nuke_groups > 0 {
+                w.set_duplicate_trash_confirm_groups(nuke_groups as i32);
+                w.set_duplicate_trash_confirm_files(nuke_files as i32);
+                w.set_duplicate_trash_confirm_open(true);
+                return;
+            }
+            super::actions::trash_entries(&w, &s, &undo, &busy, &suppressor, entries, prev_index);
+        });
+    }
+    {
+        let weak = w.as_weak();
+        let s = state.clone();
+        let undo = undo.clone();
+        let busy = operation.clone();
+        let suppressor = suppressor.clone();
+        w.on_duplicate_trash_confirm(move || {
+            let Some(w) = weak.upgrade() else { return };
+            w.set_duplicate_trash_confirm_open(false);
+            if busy.get() || s.lock().unwrap().metadata_busy {
+                s.lock().unwrap().pending_dup_trash_confirm = None;
+                w.set_action_status("File operation in progress…".into());
+                return;
+            }
+            let (entries, prev_index, changed_in_dup) = {
+                let mut s = s.lock().unwrap();
+                let Some(crate::app::state::PendingDupTrashConfirm {
+                    entries,
+                    prev_index,
+                    affected_snapshots: affected_snaps,
+                }) = s.pending_dup_trash_confirm.take()
+                else {
+                    return;
+                };
+                let ordered: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
+                let changed_count = if s.duplicate_mode {
+                    // Revalidate EVERY path originally in any affected group (including
+                    // unselected keepers that may have vanished while the modal was open,
+                    // even if a watcher rescan pruned their group to a singleton).
+                    let mut changed_paths: std::collections::HashSet<PathBuf> = affected_snaps
+                        .iter()
+                        .filter(|(p, (sz, mtime))| {
+                            !crate::app::duplicates::DuplicateReport::path_matches_expected_snapshot(
+                                p, *sz, *mtime,
+                            )
+                        })
+                        .map(|(p, _)| p.clone())
+                        .collect();
+                    let State {
+                        ref all,
+                        ref mut duplicate_report,
+                        ref mut duplicate_similar_index,
+                        ..
+                    } = *s;
+                    if let Some(report) = duplicate_report {
+                        for p in report.find_changed_paths_in_affected_groups(&ordered) {
+                            changed_paths.insert(p);
+                        }
+                        if !changed_paths.is_empty() {
+                            let existing: std::collections::HashSet<&std::path::Path> =
+                                all.iter().map(|e| e.path.as_path()).collect();
+                            report.prune_stale_or_removed(&existing);
+                            if let Some(idx) = duplicate_similar_index {
+                                idx.invalidate_stale(&existing);
+                            }
+                        }
+                    }
+                    changed_paths.len()
+                } else {
+                    0
+                };
+                if changed_count > 0 {
+                    project_with_selection(&w, &mut s, None, None);
+                    (Vec::new(), None, changed_count)
+                } else {
+                    (entries, prev_index, 0)
+                }
+            };
+            if changed_in_dup > 0 {
+                notice(
+                    &w,
+                    Err(format!(
+                        "{changed_in_dup} {} changed since duplicate scan — review updated groups before trashing",
                         if changed_in_dup == 1 { "file" } else { "files" }
                     )),
                 );
@@ -279,6 +405,16 @@ pub(super) fn wire_selection(w: &crate::app::AppWindow, ctx: &super::LibraryCtx)
                 return;
             }
             super::actions::trash_entries(&w, &s, &undo, &busy, &suppressor, entries, prev_index);
+        });
+    }
+    {
+        let weak = w.as_weak();
+        let s = state.clone();
+        w.on_duplicate_trash_cancel(move || {
+            s.lock().unwrap().pending_dup_trash_confirm = None;
+            if let Some(w) = weak.upgrade() {
+                w.set_duplicate_trash_confirm_open(false);
+            }
         });
     }
 }

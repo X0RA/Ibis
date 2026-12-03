@@ -283,6 +283,7 @@ pub(super) fn start_runtime(
                 && folder.is_dir()
                 && (resume_pending || changed_at.elapsed() > Duration::from_millis(700))
                 && !s.lock().unwrap().scanning
+                && !s.lock().unwrap().duplicate_scanning
                 && !s.lock().unwrap().metadata_busy
                 && !operation.get()
             {

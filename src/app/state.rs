@@ -7,6 +7,12 @@ use std::{
     sync::{Arc, atomic::AtomicBool, mpsc::Sender},
 };
 
+pub(super) struct PendingDupTrashConfirm {
+    pub(super) entries: Vec<ImageEntry>,
+    pub(super) prev_index: Option<usize>,
+    pub(super) affected_snapshots: HashMap<PathBuf, (u64, Option<std::time::SystemTime>)>,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub(super) settings: settings::Settings,
@@ -50,11 +56,30 @@ pub(super) struct State {
 
     pub(super) selection: selection::SelectionState,
     pub(super) duplicate_mode: bool,
+    pub(super) duplicate_modal_phase: i32,
+    pub(super) duplicate_mode_kind: duplicates::DuplicateModeKind,
+    pub(super) duplicate_similar_options: duplicates::SimilarOptions,
+    pub(super) duplicate_scope_kind: duplicates::ScanScopeKind,
+    /// Frozen input paths captured before entering duplicate mode so Options/Rescan never
+    /// lose the original Selection or Filtered scope.
+    pub(super) duplicate_frozen_selection: Option<Vec<PathBuf>>,
+    pub(super) duplicate_frozen_filtered: Option<Vec<PathBuf>>,
+    /// Cached counts shown in the open setup modal (avoid recomputing on every slider tick).
+    pub(super) duplicate_modal_counts: (usize, usize, usize),
     pub(super) duplicate_report: Option<duplicates::DuplicateReport>,
+    pub(super) duplicate_similar_index: Option<duplicates::SimilarScanIndex>,
+    pub(super) duplicate_empty_hint: String,
+    pub(super) duplicate_last_preset: Option<duplicates::DuplicateSelectPreset>,
     pub(super) duplicate_scanning: bool,
     pub(super) duplicate_scan_id: u64,
+    pub(super) duplicate_cancel: Option<Arc<AtomicBool>>,
     pub(super) pre_dup_group_mode: i32,
     pub(super) pre_dup_pair_files: bool,
+    pub(super) pre_dup_sort_column: sorting::Column,
+    pub(super) pre_dup_descending: bool,
+    pub(super) pre_dup_selection_active: bool,
+    pub(super) pre_dup_selection_paths: HashSet<PathBuf>,
+    pub(super) pending_dup_trash_confirm: Option<PendingDupTrashConfirm>,
 
     pub(super) organize_run_id: u64,
     pub(super) organize_cancel: Option<Arc<AtomicBool>>,
@@ -114,6 +139,14 @@ pub(crate) fn remove_paths_from_state(s: &mut State, paths: &[PathBuf]) -> bool 
     if let Some(ref mut report) = s.duplicate_report {
         report.prune_removed(&owned_set);
     }
+    if let Some(ref mut index) = s.duplicate_similar_index {
+        index.mark_removed(&owned_set);
+    }
+    if s.duplicate_mode {
+        duplicates::ui::refresh_empty_hint(s);
+    }
+    // Keep `pre_dup_selection_paths` intact across Trash so Trash -> Undo -> Exit still
+    // restores the original selection; exit filters against current `s.all`.
     if changed {
         s.pairs = catalog::pairs(&s.all);
     }
@@ -134,8 +167,10 @@ pub(crate) fn restore_entries_in_state(
     }
     let mut existing: std::collections::HashSet<PathBuf> =
         s.all.iter().map(|e| e.path.clone()).collect();
+    let mut restored_paths = Vec::with_capacity(items.len());
     for (entry, edit) in items {
         let path = entry.path.clone();
+        restored_paths.push(path.clone());
         if existing.insert(path.clone()) {
             s.all.push(entry);
         }
@@ -145,6 +180,32 @@ pub(crate) fn restore_entries_in_state(
         s.failed_thumbs.remove(&path);
     }
     s.pairs = catalog::pairs(&s.all);
+    if s.duplicate_mode {
+        let refreshed = {
+            let State {
+                ref all,
+                ref edits,
+                ref pairs,
+                duplicate_similar_options,
+                ref mut duplicate_similar_index,
+                ..
+            } = *s;
+            duplicate_similar_index.as_mut().and_then(|index| {
+                if !index.restore_paths(&restored_paths) {
+                    return None;
+                }
+                let existing: HashSet<&std::path::Path> =
+                    all.iter().map(|e| e.path.as_path()).collect();
+                index.invalidate_stale(&existing);
+                Some(index.regroup(duplicate_similar_options, all, edits, pairs))
+            })
+        };
+        if let Some(report) = refreshed {
+            duplicates::ui::apply_regroup_selection(s, &report);
+            s.duplicate_report = Some(report);
+            duplicates::ui::refresh_empty_hint(s);
+        }
+    }
 }
 
 pub(crate) fn apply_moved_paths_in_state(
@@ -189,13 +250,27 @@ pub(crate) fn apply_moved_paths_in_state(
                     s.selection.anchor = Some(target.clone());
                 }
                 if let Some(ref mut report) = s.duplicate_report {
-                    for g in &mut report.groups {
-                        for p in &mut g.paths {
-                            if p == source {
-                                *p = target.clone();
-                            }
+                    report.rename_path(source, target);
+                }
+                if let Some(ref mut index) = s.duplicate_similar_index {
+                    index.rename_path(source, target);
+                }
+                if let Some(ref mut scope_paths) = s.duplicate_frozen_selection {
+                    for p in scope_paths {
+                        if p == source {
+                            *p = target.clone();
                         }
                     }
+                }
+                if let Some(ref mut scope_paths) = s.duplicate_frozen_filtered {
+                    for p in scope_paths {
+                        if p == source {
+                            *p = target.clone();
+                        }
+                    }
+                }
+                if s.pre_dup_selection_paths.remove(source) {
+                    s.pre_dup_selection_paths.insert(target.clone());
                 }
                 changed = true;
             }

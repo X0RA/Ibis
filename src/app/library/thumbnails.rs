@@ -5,8 +5,29 @@ use crate::media::{
 use sha2::{Digest, Sha256};
 use std::{
     path::PathBuf,
-    sync::{Arc, atomic::AtomicU64, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
 };
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Compute the deterministic thumbnail PNG cache path for `e` given its current filesystem metadata.
+pub fn thumbnail_cache_path(e: &ImageEntry, meta: &std::fs::Metadata) -> PathBuf {
+    let mut hash = Sha256::new();
+    hash.update(e.path.as_os_str().as_encoded_bytes());
+    hash.update(format!(
+        "v1:{}:{:?}:{}",
+        meta.len(),
+        meta.modified(),
+        e.orientation
+    ));
+    crate::paths::cache_dir()
+        .join("thumbnails")
+        .join(format!("{:x}.png", hash.finalize()))
+}
 
 pub struct Worker {
     pub requests: mpsc::Sender<(u64, Vec<ImageEntry>)>,
@@ -56,17 +77,10 @@ impl Worker {
 }
 fn thumbnail(e: &ImageEntry, cancel: &Cancellation) -> Result<PathBuf, String> {
     let meta = std::fs::metadata(&e.path).map_err(|e| e.to_string())?;
-    let mut hash = Sha256::new();
-    hash.update(e.path.as_os_str().as_encoded_bytes());
-    hash.update(format!(
-        "v1:{}:{:?}:{}",
-        meta.len(),
-        meta.modified(),
-        e.orientation
-    ));
-    let dir = crate::paths::cache_dir().join("thumbnails");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join(format!("{:x}.png", hash.finalize()));
+    let path = thumbnail_cache_path(e, &meta);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
     if path.exists() {
         return Ok(path);
     }
@@ -106,7 +120,8 @@ fn thumbnail(e: &ImageEntry, cancel: &Cancellation) -> Result<PathBuf, String> {
         )?
         .pixels
     };
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
     pixels
         .save_with_format(&tmp, image::ImageFormat::Png)
         .map_err(|e| e.to_string())?;

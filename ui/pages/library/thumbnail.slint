@@ -104,20 +104,20 @@ export component Thumbnail inherits Rectangle {
                 vertical-alignment: center;
             }
         }
-        if root.entry.copy-badge: Rectangle {
+        if root.entry.badge-text != "": Rectangle {
             x: parent.width - self.width - 6px;
             y: parent.height - 24px;
             height: 18px;
-            width: copy-label.preferred-width + 10px;
+            width: badge-label.preferred-width + 10px;
             border-radius: 4px;
-            background: #0a0b0dd9;
+            background: root.entry.badge-text == "Best" ? #0e241ad9 : #0a0b0dd9;
             border-width: 1px;
-            border-color: Theme.selected-border;
-            copy-label := Text {
+            border-color: root.entry.badge-text == "Best" ? #2e6b4f : Theme.selected-border;
+            badge-label := Text {
                 x: 5px;
                 height: parent.height;
-                text: "Copy";
-                color: #9ac9ff;
+                text: root.entry.badge-text;
+                color: root.entry.badge-text == "Best" ? #7ee2b8 : #9ac9ff;
                 font-size: 10px;
                 font-weight: 600;
                 vertical-alignment: center;

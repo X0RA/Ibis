@@ -7,7 +7,8 @@ import { Theme } from "../../theme.slint";
 import { ImageRow, LibraryBand, DateMark, FilterChip, ContextItem } from "../../media-types.slint";
 import { DateRail } from "date-rail.slint";
 import { DuplicatesBar } from "duplicates-bar.slint";
-import { DuplicateScanOverlay } from "duplicate-scan-overlay.slint";
+import { DuplicateScanModal } from "duplicate-scan-modal.slint";
+import { DuplicateTrashConfirmModal } from "duplicate-trash-confirm-modal.slint";
 import { ImageListRow, ListColumns } from "image-list-row.slint";
 import { KeybindsModal } from "keybinds-modal.slint";
 import { LibraryContextMenu } from "library-context-menu.slint";
@@ -85,7 +86,26 @@ export component LibraryPage inherits Rectangle {
 
     // Duplicate mode & scanner
     in property <bool> duplicate-mode: false;
-    in property <bool> duplicate-scanning: false;
+    in property <int> duplicate-modal-phase: 0; // 0 = hidden, 1 = setup, 2 = scanning
+    in property <int> duplicate-active-mode-kind: 0; // committed active report mode: 0 = Exact, 1 = Similar
+    in property <int> duplicate-active-distance: 6;
+    in property <int> duplicate-active-percent: 90;
+    in-out property <int> duplicate-mode-kind: 0; // setup modal draft: 0 = Exact, 1 = Similar
+    in-out property <int> duplicate-scope-kind: 0; // 0 = Folder, 1 = Filtered, 2 = Selection
+    in property <bool> duplicate-scope-has-selection: false;
+    in property <bool> duplicate-scope-has-filter: false;
+    in property <int> duplicate-scope-selection-count: 0;
+    in property <int> duplicate-scope-filtered-count: 0;
+    in property <int> duplicate-scope-folder-count: 0;
+    in property <string> duplicate-scope-note;
+    in property <bool> duplicate-can-start: true;
+    in-out property <int> duplicate-similar-distance: 6;
+    in property <int> duplicate-similar-percent: 90;
+    in property <string> duplicate-similar-hint;
+    in-out property <bool> duplicate-ignore-raw-pairs: true;
+    in-out property <bool> duplicate-ignore-aspect-ratio: true;
+    in-out property <bool> duplicate-include-videos: false;
+    in property <bool> duplicate-ffmpeg-available: true;
     in property <string> duplicate-scan-stage;
     in property <int> duplicate-scan-completed: 0;
     in property <int> duplicate-scan-total: 0;
@@ -93,6 +113,11 @@ export component LibraryPage inherits Rectangle {
     in property <int> duplicate-group-count: 0;
     in property <int> duplicate-file-count: 0;
     in property <string> duplicate-reclaimable;
+    in property <string> duplicate-scope-label;
+    in property <string> duplicate-empty-hint;
+    in property <bool> duplicate-trash-confirm-open: false;
+    in property <int> duplicate-trash-confirm-groups: 0;
+    in property <int> duplicate-trash-confirm-files: 0;
 
     // Batch Organize modal
     in property <int> organize-phase: 0;
@@ -131,7 +156,7 @@ export component LibraryPage inherits Rectangle {
     in property <string> undo-confirm-destination;
     in property <string> undo-confirm-detail;
 
-    private property <bool> any-modal-open: root.keybinds-open || root.organize-phase != 0 || root.undo-confirm-open || root.duplicate-scanning;
+    private property <bool> any-modal-open: root.keybinds-open || root.organize-phase != 0 || root.undo-confirm-open || root.duplicate-modal-phase != 0 || root.duplicate-trash-confirm-open;
     private property <length> rail-width: root.duplicate-mode ? 16px : root.group-mode == 2 ? 94px : root.group-mode == 3 ? 84px : 16px;
     out property <int> columns: root.grid ? max(1, floor((root.width - root.rail-width - 28px) / 162px)) : 1;
     out property <float> row-height: root.grid ? (root.width - root.rail-width - 40px - (root.columns - 1) * 12px) / root.columns / 1px + 40 : 44;
@@ -197,9 +222,24 @@ export component LibraryPage inherits Rectangle {
 
     // Duplicate scanner callbacks
     callback toggle-duplicate-mode();
-    callback duplicate-rescan();
+    callback duplicate-open-options();
+    callback duplicate-close-modal();
+    callback duplicate-config-changed();
+    callback duplicate-start-scan();
     callback duplicate-cancel-scan();
     callback duplicate-select-preset(int);
+    callback duplicate-live-distance-changed(int);
+    callback duplicate-trash-confirm();
+    callback duplicate-trash-cancel();
+
+    changed duplicate-modal-phase => {
+        if root.duplicate-modal-phase != 0 { duplicate-scan-modal.focus-content(); }
+        else if root.visible { keys.focus(); }
+    }
+    changed duplicate-trash-confirm-open => {
+        if root.duplicate-trash-confirm-open { duplicate-trash-confirm-modal.focus-content(); }
+        else if root.visible { keys.focus(); }
+    }
 
     changed organize-phase => {
         if root.organize-phase != 0 { organize-modal.focus-content(); }
@@ -414,12 +454,12 @@ export component LibraryPage inherits Rectangle {
                     }
                     ToolButton {
                         text: root.width < 940px ? "Dups" : "Duplicates";
-                        label: root.duplicate-mode ? "Exit duplicate scanner" : "Scan folder for exact duplicates";
+                        label: root.duplicate-mode ? "Exit duplicate scanner" : "Find exact or visually similar duplicates";
                         icon: Icons.copy;
                         icon-only: root.width < 760px;
                         chip: true;
                         active: root.duplicate-mode;
-                        enabled: !root.busy && !root.duplicate-scanning && root.folder != "";
+                        enabled: !root.busy && root.duplicate-modal-phase != 2 && root.folder != "";
                         clicked => { root.toggle-duplicate-mode(); keys.focus(); }
                     }
                     if !root.duplicate-mode: ToolButton {
@@ -488,12 +528,17 @@ export component LibraryPage inherits Rectangle {
             }
 
             if root.duplicate-mode: DuplicatesBar {
+                mode-kind: root.duplicate-active-mode-kind;
                 group-count: root.duplicate-group-count;
                 file-count: root.duplicate-file-count;
                 reclaimable-label: root.duplicate-reclaimable;
-                busy: root.busy || root.duplicate-scanning;
+                scope-label: root.duplicate-scope-label;
+                similar-distance: root.duplicate-active-distance;
+                similar-percent: root.duplicate-active-percent;
+                busy: root.busy || root.duplicate-modal-phase == 2;
                 select-preset(idx) => { root.duplicate-select-preset(idx); keys.focus(); }
-                rescan => { root.duplicate-rescan(); }
+                live-distance-changed(d) => { root.duplicate-live-distance-changed(d); }
+                open-options => { root.duplicate-open-options(); }
                 exit-duplicates => { root.toggle-duplicate-mode(); keys.focus(); }
             }
 
@@ -556,7 +601,13 @@ export component LibraryPage inherits Rectangle {
                             spacing: 8px;
                             alignment: start;
                             Text { text: band.label; color: Theme.foreground; font-size: 13px; font-weight: 600; }
-                            Text { text: root.duplicate-mode ? band.count + " copies" : band.count; color: Theme.muted; font-size: 12px; }
+                            Text {
+                                text: root.duplicate-mode
+                                    ? (root.duplicate-active-mode-kind == 1 ? band.count + " items" : band.count + " copies")
+                                    : band.count;
+                                color: Theme.muted;
+                                font-size: 12px;
+                            }
                         }
                         HorizontalLayout {
                             y: band.label != "" ? (root.grid ? 42px : 36px) : 0px;
@@ -603,10 +654,13 @@ export component LibraryPage inherits Rectangle {
                     jump(index, offset) => { root.select-row(index); image-list.content-y = -clamp(offset, 0, max(0, (image-list.content-height - image-list.visible-height) / 1px)) * 1px; }
                 }
                 if root.images.length == 0 && !root.busy: Text {
-                    text: root.folder == "" ? "Open a folder to browse your photos and videos" : "No matching photos or videos";
+                    text: root.duplicate-mode && root.duplicate-empty-hint != ""
+                        ? root.duplicate-empty-hint
+                        : (root.folder == "" ? "Open a folder to browse your photos and videos" : "No matching photos or videos");
                     color: Theme.muted;
                     horizontal-alignment: center;
                     vertical-alignment: center;
+                    wrap: word-wrap;
                 }
             }
 
@@ -632,16 +686,48 @@ export component LibraryPage inherits Rectangle {
         y: root.height - self.height - 46px;
     }
 
-    if root.duplicate-scanning: DuplicateScanOverlay {
+    duplicate-scan-modal := DuplicateScanModal {
         x: 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
+        phase: root.duplicate-modal-phase;
+        mode-kind <=> root.duplicate-mode-kind;
+        scope-kind <=> root.duplicate-scope-kind;
+        scope-has-selection: root.duplicate-scope-has-selection;
+        scope-has-filter: root.duplicate-scope-has-filter;
+        scope-selection-count: root.duplicate-scope-selection-count;
+        scope-filtered-count: root.duplicate-scope-filtered-count;
+        scope-folder-count: root.duplicate-scope-folder-count;
+        scope-note: root.duplicate-scope-note;
+        can-start: root.duplicate-can-start;
+        similar-distance <=> root.duplicate-similar-distance;
+        similar-percent: root.duplicate-similar-percent;
+        similar-hint: root.duplicate-similar-hint;
+        ignore-raw-pairs <=> root.duplicate-ignore-raw-pairs;
+        ignore-aspect-ratio <=> root.duplicate-ignore-aspect-ratio;
+        include-videos <=> root.duplicate-include-videos;
+        ffmpeg-available: root.duplicate-ffmpeg-available;
         stage-label: root.duplicate-scan-stage;
         completed: root.duplicate-scan-completed;
         total: root.duplicate-scan-total;
         progress: root.duplicate-scan-progress;
-        cancel => { root.duplicate-cancel-scan(); }
+        close => { root.duplicate-close-modal(); keys.focus(); }
+        config-changed => { root.duplicate-config-changed(); }
+        start => { root.duplicate-start-scan(); }
+        cancel => { root.duplicate-cancel-scan(); keys.focus(); }
+    }
+
+    duplicate-trash-confirm-modal := DuplicateTrashConfirmModal {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        visible: root.duplicate-trash-confirm-open;
+        group-count: root.duplicate-trash-confirm-groups;
+        file-count: root.duplicate-trash-confirm-files;
+        confirm => { root.duplicate-trash-confirm(); keys.focus(); }
+        cancel => { root.duplicate-trash-cancel(); keys.focus(); }
     }
 
     keybinds-modal := KeybindsModal {

@@ -27,8 +27,8 @@ export component LibraryPreview inherits Window {
         return { path: path, name: "Holiday.jpg", rating: 4, rejected: false, dimensions-label: "6000 × 4000", camera-label: "Canon EOS R5", format-label: "JPEG" };
     }
     in property <[ImageRow]> dup-rows:[
-        {index:0,band:0,path:"/Photos/Holiday.jpg",name:"Holiday.jpg",format:"JPEG",rating:4,thumbnail:@image-url("fixtures/folder-thumbnail.svg"),date:"2026-10-27",subtitle:"Trip/Originals",checked:false,copy-badge:false},
-        {index:1,band:0,path:"/Photos/Exports/Holiday (1).jpg",name:"Holiday (1).jpg",format:"JPEG",thumbnail:@image-url("fixtures/folder-thumbnail.svg"),date:"2026-10-27",subtitle:"Exports",checked:true,copy-badge:true},
+        {index:0,band:0,path:"/Photos/Holiday.jpg",name:"Holiday.jpg",format:"JPEG",rating:4,thumbnail:@image-url("fixtures/folder-thumbnail.svg"),date:"2026-10-27",subtitle:"6000×4000 · 6.4 MB",checked:false,badge-text:"Best"},
+        {index:1,band:0,path:"/Photos/Exports/Holiday_web.jpg",name:"Holiday_web.jpg",format:"JPEG",thumbnail:@image-url("fixtures/folder-thumbnail.svg"),date:"2026-10-27",subtitle:"Exports · 1920×1280 · 420 KB",checked:true,badge-text:""},
     ];
     // Narrow (640×480 minimum window size) with drawer open in list mode
     LibraryPage {
@@ -42,14 +42,15 @@ export component LibraryPreview inherits Window {
         selected-index:0; visible-count:2; total-count:248;
         context-item-info(path) => { return root.mock-context-info(path); }
     }
-    // Medium (900px) Duplicate Mode with copy-named selection
+    // Medium (900px) Similar Duplicate Mode with live slider and Best badge
     LibraryPage {
         x:650px; y:0px; width:900px; height:480px;
-        duplicate-mode:true; select-mode:true; selected-count:1;
-        duplicate-group-count:1; duplicate-file-count:2; duplicate-reclaimable:"4.2 MB reclaimable";
-        folder:"/Photos/Duplicates"; status:"2 duplicates in 1 group"; images:root.dup-rows;
-        bands:[{label:"Group 1 · 4.2 MB each (4.2 MB reclaimable)",count:2,offset:0,size:248,cells:root.dup-rows}];
-        visible-bands:[{label:"Group 1 · 4.2 MB each (4.2 MB reclaimable)",count:2,offset:0,size:248,cells:root.dup-rows}];
+        duplicate-mode:true; duplicate-active-mode-kind:1; select-mode:true; selected-count:1;
+        duplicate-group-count:1; duplicate-file-count:2; duplicate-reclaimable:"~420 KB reclaimable";
+        duplicate-active-distance:6; duplicate-active-percent:90;
+        folder:"/Photos/Duplicates"; status:"2 similar items in 1 group"; images:root.dup-rows;
+        bands:[{label:"Group 1 · 94% visual match · ~420 KB reclaimable",count:2,offset:0,size:248,cells:root.dup-rows}];
+        visible-bands:[{label:"Group 1 · 94% visual match · ~420 KB reclaimable",count:2,offset:0,size:248,cells:root.dup-rows}];
         selected-index:0; visible-count:2; total-count:248;
         context-item-info(path) => { return root.mock-context-info(path); }
     }

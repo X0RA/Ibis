@@ -1,0 +1,93 @@
+import "../assets/fonts/Inter.ttf";
+import { DuplicateScanModal } from "../pages/library/duplicate-scan-modal.slint";
+import { DuplicateTrashConfirmModal } from "../pages/library/duplicate-trash-confirm-modal.slint";
+import { Theme } from "../theme.slint";
+
+export component DuplicateScanModalPreview inherits Window {
+    default-font-family: "Inter";
+    background: Theme.background;
+    width: 1180px;
+    height: 920px;
+
+    // Top-left: Similar mode setup with selection scope banner
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 580px;
+        height: 540px;
+        clip: true;
+
+        DuplicateScanModal {
+            phase: 1;
+            mode-kind: 1;
+            scope-kind: 2;
+            scope-has-selection: true;
+            scope-has-filter: true;
+            scope-selection-count: 24;
+            scope-filtered-count: 140;
+            scope-folder-count: 1284;
+            scope-note: "Scanning current selection (24 files) — not the entire folder (1284 files).";
+            can-start: true;
+            similar-distance: 6;
+            similar-percent: 90;
+            similar-hint: "Default · Compressed exports (WhatsApp, saved Instagram photos), RAW vs JPEG, light edits, and re-encoded videos.";
+            ignore-raw-pairs: true;
+            ignore-aspect-ratio: true;
+            include-videos: false;
+            ffmpeg-available: true;
+        }
+    }
+
+    // Top-right: Exact mode setup with 1-item warning
+    Rectangle {
+        x: 590px;
+        y: 0px;
+        width: 580px;
+        height: 540px;
+        clip: true;
+
+        DuplicateScanModal {
+            phase: 1;
+            mode-kind: 0;
+            scope-kind: 2;
+            scope-has-selection: true;
+            scope-has-filter: false;
+            scope-selection-count: 1;
+            scope-folder-count: 420;
+            scope-note: "Only 1 file selected — select at least 2 files, or switch scope below.";
+            can-start: false;
+        }
+    }
+
+    // Bottom-left: Phase 2 scanning progress
+    Rectangle {
+        x: 0px;
+        y: 550px;
+        width: 580px;
+        height: 360px;
+        clip: true;
+
+        DuplicateScanModal {
+            phase: 2;
+            mode-kind: 1;
+            stage-label: "Stage 2 · Analyzing photos…";
+            completed: 312;
+            total: 840;
+            progress: 0.48;
+        }
+    }
+
+    // Bottom-right: All-in-group Trash confirmation modal
+    Rectangle {
+        x: 590px;
+        y: 550px;
+        width: 580px;
+        height: 360px;
+        clip: true;
+
+        DuplicateTrashConfirmModal {
+            group-count: 2;
+            file-count: 5;
+        }
+    }
+}

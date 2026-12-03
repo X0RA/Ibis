@@ -1,7 +1,7 @@
 export struct ImageRow {
     path: string, name: string, directory: string, format: string, date: string, source: string,
     thumbnail: image, index: int, band: int, rating: int, rejected: bool, paired: bool, rotation: int, video: bool, raw: bool, duration: string, year: string,
-    checked: bool, subtitle: string, copy-badge: bool,
+    checked: bool, subtitle: string, badge-text: string,
 }
 export struct LibraryBand { label: string, count: int, cells: [ImageRow], offset: float, size: float }
 

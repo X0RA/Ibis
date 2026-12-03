@@ -18,7 +18,8 @@ pub(crate) fn start_scan(
         window.set_select_mode(false);
         window.set_selected_count(0);
         window.set_duplicate_mode(false);
-        window.set_duplicate_scanning(false);
+        window.set_duplicate_modal_phase(0);
+        window.set_duplicate_trash_confirm_open(false);
         window.set_organize_phase(0);
         window.set_undo_confirm_open(false);
     }
@@ -34,9 +35,20 @@ pub(crate) fn start_scan(
         if new_folder {
             s.selection.exit();
             s.duplicate_mode = false;
+            s.duplicate_modal_phase = 0;
             s.duplicate_report = None;
+            s.duplicate_similar_index = None;
+            s.duplicate_frozen_selection = None;
+            s.duplicate_frozen_filtered = None;
+            s.duplicate_last_preset = None;
             s.duplicate_scanning = false;
             s.duplicate_scan_id = s.duplicate_scan_id.wrapping_add(1);
+            if let Some(cancel) = s.duplicate_cancel.take() {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            s.pre_dup_selection_active = false;
+            s.pre_dup_selection_paths.clear();
+            s.pending_dup_trash_confirm = None;
             s.organize_run_id = s.organize_run_id.wrapping_add(1);
             if let Some(cancel) = s.organize_cancel.take() {
                 cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -125,12 +137,19 @@ pub(crate) fn start_scan(
                     let State {
                         ref all,
                         ref mut duplicate_report,
+                        ref mut duplicate_similar_index,
                         ..
                     } = *state;
+                    let existing: std::collections::HashSet<&std::path::Path> =
+                        all.iter().map(|e| e.path.as_path()).collect();
                     if let Some(dup_report) = duplicate_report {
-                        let existing: std::collections::HashSet<&std::path::Path> =
-                            all.iter().map(|e| e.path.as_path()).collect();
                         dup_report.prune_stale_or_removed(&existing);
+                    }
+                    if let Some(idx) = duplicate_similar_index {
+                        idx.invalidate_stale(&existing);
+                    }
+                    if state.duplicate_mode {
+                        crate::app::duplicates::ui::refresh_empty_hint(&mut state);
                     }
                     state.failed_thumbs.clear();
                     state.thumbs.clear();
@@ -159,7 +178,12 @@ pub(crate) fn start_scan(
                         }
                     } else if missing && !window.get_viewer_from_import() {
                         window.invoke_close_photo();
-                    } else if !window.get_viewer_open() && window.get_active_page() == PAGE_LIBRARY
+                    } else if !window.get_viewer_open()
+                        && window.get_active_page() == PAGE_LIBRARY
+                        && window.get_duplicate_modal_phase() == 0
+                        && !window.get_duplicate_trash_confirm_open()
+                        && window.get_organize_phase() == 0
+                        && !window.get_undo_confirm_open()
                     {
                         window.invoke_focus_library();
                     }

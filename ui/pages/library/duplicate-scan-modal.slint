@@ -1,0 +1,602 @@
+import { CheckBox, ProgressIndicator, ScrollView, Slider } from "std-widgets.slint";
+import { SegmentedControl } from "../../components/segmented-control.slint";
+import { ToolButton } from "../../components/tool-button.slint";
+import { Icons } from "../../icons.slint";
+import { Theme } from "../../theme.slint";
+
+export component DuplicateScanModal inherits Rectangle {
+    // 0 = hidden, 1 = setup, 2 = scanning
+    in property <int> phase: 0;
+
+    // Setup properties
+    in-out property <int> mode-kind: 0; // 0 = Exact, 1 = Similar
+    in-out property <int> scope-kind: 0; // 0 = Entire folder, 1 = Filtered, 2 = Selection
+    in property <bool> scope-has-selection: false;
+    in property <bool> scope-has-filter: false;
+    in property <int> scope-selection-count: 0;
+    in property <int> scope-filtered-count: 0;
+    in property <int> scope-folder-count: 0;
+    in property <string> scope-note;
+    in property <bool> can-start: true;
+
+    // Similar controls (distance 0..=16; slider uses 16 - distance so right = stricter/100%)
+    in-out property <int> similar-distance: 6;
+    in property <int> similar-percent: 90;
+    in property <string> similar-hint;
+    in-out property <bool> ignore-raw-pairs: true;
+    in-out property <bool> ignore-aspect-ratio: true;
+    in-out property <bool> include-videos: false;
+    in property <bool> ffmpeg-available: true;
+
+    // Progress properties
+    in property <string> stage-label;
+    in property <int> completed: 0;
+    in property <int> total: 0;
+    in property <float> progress: 0.0;
+
+    // Callbacks
+    callback close();
+    callback config-changed();
+    callback start();
+    callback cancel();
+
+    private property <float> clamped-progress: clamp(root.progress, 0, 1);
+    private property <bool> scoped-narrow: root.scope-kind != 0;
+    private property <bool> show-scope-switcher: root.scope-has-selection || root.scope-has-filter;
+    private property <float> slider-pos: 16 - clamp(root.similar-distance, 0, 16);
+
+    changed similar-distance => {
+        root.slider-pos = 16 - clamp(root.similar-distance, 0, 16);
+    }
+    private property <string> start-button-label:
+        root.scope-kind == 2 ? "Scan " + root.scope-selection-count + " selected"
+        : root.scope-kind == 1 ? "Scan " + root.scope-filtered-count + " filtered"
+        : "Scan folder";
+
+    width: 100%;
+    height: 100%;
+    visible: root.phase != 0;
+    forward-focus: modal-focus;
+
+    public function focus-content() {
+        modal-focus.focus();
+    }
+
+    modal-focus := FocusScope {
+        width: 100%;
+        height: 100%;
+        enabled: root.phase != 0;
+        key-pressed(event) => {
+            if event.text == Key.Escape && root.phase == 1 {
+                root.close();
+                return accept;
+            }
+            if event.text == Key.Return && root.phase == 1 && root.can-start {
+                root.start();
+                return accept;
+            }
+            return reject;
+        }
+
+        // Dimmed backdrop
+        if root.phase != 0: Rectangle {
+            width: 100%;
+            height: 100%;
+            background: #060607b8;
+            TouchArea {
+                clicked => {
+                    if root.phase == 1 {
+                        root.close();
+                    }
+                }
+            }
+        }
+
+        // Phase 1: Setup Modal
+        if root.phase == 1: setup-card := Rectangle {
+            width: min(520px, max(300px, root.width - 36px));
+            height: min(
+                setup-header.preferred-height + setup-content.preferred-height + setup-footer.preferred-height + 36px,
+                root.height - 32px
+            );
+            x: (root.width - self.width) / 2;
+            y: (root.height - self.height) / 2;
+            background: Theme.surface;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.control-border;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000080;
+            drop-shadow-offset-y: 8px;
+
+            TouchArea { }
+
+            Rectangle {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: parent.height - 2px;
+                border-radius: 9px;
+                clip: true;
+
+                VerticalLayout {
+                    spacing: 0px;
+
+                    // Header
+                    Rectangle {
+                        height: setup-header.preferred-height;
+                        background: Theme.surface;
+
+                        setup-header := HorizontalLayout {
+                            padding-left: 20px;
+                            padding-right: 16px;
+                            padding-top: 14px;
+                            padding-bottom: 14px;
+                            spacing: 12px;
+                            alignment: stretch;
+
+                            VerticalLayout {
+                                min-width: 0px;
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                alignment: center;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: LayoutAlignment.start;
+
+                                    Rectangle {
+                                        width: 16px;
+                                        height: 20px;
+                                        Image {
+                                            y: 2px;
+                                            width: 16px;
+                                            height: 16px;
+                                            source: Icons.layers;
+                                            colorize: #e5a95c;
+                                            image-fit: contain;
+                                        }
+                                    }
+                                    Text {
+                                        min-width: 0px;
+                                        text: "Find duplicates";
+                                        color: Theme.foreground;
+                                        font-size: 16px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                                Text {
+                                    min-width: 0px;
+                                    text: root.mode-kind == 1
+                                        ? "Match visually similar photos, edits, and re-encodes"
+                                        : "Find byte-for-byte identical files";
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                }
+                            }
+
+                            VerticalLayout {
+                                horizontal-stretch: 0;
+                                alignment: center;
+
+                                SegmentedControl {
+                                    options: ["Exact", "Similar"];
+                                    label-prefix: "Mode: ";
+                                    current-index <=> root.mode-kind;
+                                    selected(_) => { root.config-changed(); }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 1px;
+                        background: Theme.border;
+                    }
+
+                    // Scrollable setup body
+                    Rectangle {
+                        vertical-stretch: 1;
+                        min-height: 0px;
+                        clip: true;
+
+                        setup-scroll := ScrollView {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                            horizontal-scrollbar-policy: always-off;
+                            content-width: self.visible-width;
+                            content-height: setup-content.preferred-height + 32px;
+
+                            setup-content := VerticalLayout {
+                                x: 20px;
+                                y: 16px;
+                                width: max(0px, setup-card.width - 44px);
+                                height: self.preferred-height;
+                                spacing: 14px;
+                                alignment: LayoutAlignment.start;
+
+                                // Scope callout banner
+                                Rectangle {
+                                    background: !root.can-start ? #2a1818 : root.scoped-narrow ? #241d15 : Theme.raised;
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: !root.can-start ? #6a2e2e : root.scoped-narrow ? #5a4326 : Theme.border;
+                                    height: scope-box.preferred-height;
+
+                                    scope-box := VerticalLayout {
+                                        padding-left: 12px;
+                                        padding-right: 12px;
+                                        padding-top: 10px;
+                                        padding-bottom: 10px;
+                                        spacing: 8px;
+
+                                        Text {
+                                            text: root.scope-note;
+                                            color: !root.can-start ? Theme.danger : root.scoped-narrow ? #f0c27b : Theme.secondary;
+                                            font-size: 12px;
+                                            font-weight: root.scoped-narrow || !root.can-start ? 600 : 400;
+                                            wrap: word-wrap;
+                                        }
+
+                                        if root.show-scope-switcher: HorizontalLayout {
+                                            spacing: 6px;
+                                            alignment: LayoutAlignment.start;
+
+                                            if root.scope-has-selection: ToolButton {
+                                                text: "Selection (" + root.scope-selection-count + ")";
+                                                chip: true;
+                                                active: root.scope-kind == 2;
+                                                clicked => {
+                                                    root.scope-kind = 2;
+                                                    root.config-changed();
+                                                }
+                                            }
+                                            if root.scope-has-filter: ToolButton {
+                                                text: "Filtered (" + root.scope-filtered-count + ")";
+                                                chip: true;
+                                                active: root.scope-kind == 1;
+                                                clicked => {
+                                                    root.scope-kind = 1;
+                                                    root.config-changed();
+                                                }
+                                            }
+                                            ToolButton {
+                                                text: "Entire folder (" + root.scope-folder-count + ")";
+                                                chip: true;
+                                                active: root.scope-kind == 0;
+                                                clicked => {
+                                                    root.scope-kind = 0;
+                                                    root.config-changed();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Exact mode explanation
+                                if root.mode-kind == 0: Rectangle {
+                                    background: Theme.raised;
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    height: exact-box.preferred-height;
+
+                                    exact-box := VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 6px;
+
+                                        Text {
+                                            text: "3-stage verified exact match";
+                                            color: Theme.foreground;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                        }
+                                        Text {
+                                            text: "Groups photos and videos with identical file contents using file size, partial hashing, and full SHA-256 verification. Zero false positives.";
+                                            color: Theme.secondary;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                // Similar mode controls
+                                if root.mode-kind == 1: VerticalLayout {
+                                    spacing: 12px;
+
+                                    // Similarity threshold section
+                                    VerticalLayout {
+                                        spacing: 8px;
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text {
+                                                text: "SIMILARITY THRESHOLD";
+                                                color: Theme.muted;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                            }
+                                            Text {
+                                                text: root.similar-percent + "% · max diff " + root.similar-distance + "/63";
+                                                color: Theme.foreground;
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        // Quick preset chips (compact so all 4 fit cleanly without clipping)
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            alignment: LayoutAlignment.start;
+
+                                            ToolButton {
+                                                text: "95% Exact";
+                                                chip: true;
+                                                active: root.similar-distance == 3;
+                                                clicked => {
+                                                    root.similar-distance = 3;
+                                                    root.slider-pos = 13;
+                                                    root.config-changed();
+                                                }
+                                            }
+                                            ToolButton {
+                                                text: "90% Strict";
+                                                chip: true;
+                                                active: root.similar-distance == 6;
+                                                clicked => {
+                                                    root.similar-distance = 6;
+                                                    root.slider-pos = 10;
+                                                    root.config-changed();
+                                                }
+                                            }
+                                            ToolButton {
+                                                text: "86% Balanced";
+                                                chip: true;
+                                                active: root.similar-distance == 9;
+                                                clicked => {
+                                                    root.similar-distance = 9;
+                                                    root.slider-pos = 7;
+                                                    root.config-changed();
+                                                }
+                                            }
+                                            ToolButton {
+                                                text: "79% Loose";
+                                                chip: true;
+                                                active: root.similar-distance == 13;
+                                                clicked => {
+                                                    root.similar-distance = 13;
+                                                    root.slider-pos = 3;
+                                                    root.config-changed();
+                                                }
+                                            }
+                                        }
+
+                                        // Continuous slider (left = looser 75%, right = stricter 100%)
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text {
+                                                text: "75%";
+                                                color: Theme.muted;
+                                                font-size: 11px;
+                                                vertical-alignment: center;
+                                            }
+                                            Slider {
+                                                horizontal-stretch: 1;
+                                                minimum: 0;
+                                                maximum: 16;
+                                                step: 1;
+                                                value <=> root.slider-pos;
+                                                accessible-label: "Visual similarity threshold";
+                                                changed(val) => {
+                                                    root.similar-distance = 16 - round(val);
+                                                    root.config-changed();
+                                                }
+                                            }
+                                            Text {
+                                                text: "100%";
+                                                color: Theme.muted;
+                                                font-size: 11px;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        // Plain-English explanation of what this level matches
+                                        Rectangle {
+                                            background: Theme.raised;
+                                            border-radius: 6px;
+                                            border-width: 1px;
+                                            border-color: Theme.border;
+                                            height: hint-box.preferred-height;
+
+                                            hint-box := VerticalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                padding-top: 8px;
+                                                padding-bottom: 8px;
+                                                Text {
+                                                    text: root.similar-hint;
+                                                    color: Theme.secondary;
+                                                    font-size: 11.5px;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Options checkboxes
+                                    VerticalLayout {
+                                        spacing: 6px;
+
+                                        Text {
+                                            text: "OPTIONS";
+                                            color: Theme.muted;
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                        }
+
+                                        CheckBox {
+                                            text: "Ignore RAW + JPEG / HEIC pairs";
+                                            checked <=> root.ignore-raw-pairs;
+                                            toggled => { root.config-changed(); }
+                                        }
+                                        CheckBox {
+                                            text: "Ignore different aspect ratios (±15%)";
+                                            checked <=> root.ignore-aspect-ratio;
+                                            toggled => { root.config-changed(); }
+                                        }
+                                        CheckBox {
+                                            text: root.ffmpeg-available
+                                                ? "Include videos (duration + 4-frame visual check)"
+                                                : "Include videos (requires FFmpeg on PATH)";
+                                            checked <=> root.include-videos;
+                                            enabled: root.ffmpeg-available;
+                                            toggled => { root.config-changed(); }
+                                        }
+                                        Text {
+                                            text: "Exact byte-identical matches are always included. You can also adjust similarity live in the bar after scanning.";
+                                            color: Theme.muted;
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 1px;
+                        background: Theme.border;
+                    }
+
+                    // Footer
+                    Rectangle {
+                        height: setup-footer.preferred-height;
+                        background: Theme.surface;
+
+                        setup-footer := HorizontalLayout {
+                            padding-left: 20px;
+                            padding-right: 20px;
+                            padding-top: 12px;
+                            padding-bottom: 12px;
+                            spacing: 8px;
+
+                            Rectangle { horizontal-stretch: 1; }
+
+                            ToolButton {
+                                text: "Cancel";
+                                label: "Cancel duplicate setup";
+                                chip: true;
+                                clicked => { root.close(); }
+                            }
+
+                            ToolButton {
+                                text: root.start-button-label;
+                                label: "Start duplicate scan";
+                                primary: true;
+                                chip: true;
+                                enabled: root.can-start;
+                                clicked => { root.start(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase 2: Scanning Progress Card
+        if root.phase == 2: Rectangle {
+            width: min(400px, max(260px, root.width - 40px));
+            height: scan-body.preferred-height;
+            x: (root.width - self.width) / 2;
+            y: (root.height - self.height) / 2;
+            background: Theme.surface;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.control-border;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000080;
+            drop-shadow-offset-y: 8px;
+
+            TouchArea { }
+
+            scan-body := VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle {
+                        width: 16px;
+                        height: 20px;
+                        horizontal-stretch: 0;
+                        Image {
+                            y: (parent.height - 16px) / 2;
+                            width: 16px;
+                            height: 16px;
+                            source: Icons.layers;
+                            colorize: #e5a95c;
+                            image-fit: contain;
+                        }
+                    }
+                    Text {
+                        min-width: 0px;
+                        horizontal-stretch: 1;
+                        text: root.mode-kind == 1 ? "Finding similar media" : "Finding exact duplicates";
+                        color: Theme.foreground;
+                        font-size: 14px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        min-width: 0px;
+                        horizontal-stretch: 1;
+                        text: root.stage-label != "" ? root.stage-label : "Scanning files…";
+                        color: Theme.secondary;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if root.total > 0: Text {
+                        horizontal-stretch: 0;
+                        text: root.completed + " / " + root.total + " · " + floor(root.clamped-progress * 100) + "%";
+                        color: Theme.muted;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                ProgressIndicator {
+                    height: 6px;
+                    progress: root.clamped-progress;
+                    indeterminate: root.total <= 0 && root.clamped-progress <= 0;
+                    accessible-label: root.mode-kind == 1 ? "Scanning for similar media" : "Scanning for exact duplicates";
+                }
+
+                HorizontalLayout {
+                    Rectangle { horizontal-stretch: 1; }
+                    ToolButton {
+                        text: "Cancel";
+                        label: "Cancel duplicate scan";
+                        chip: true;
+                        danger: true;
+                        clicked => { root.cancel(); }
+                    }
+                }
+            }
+        }
+    }
+}

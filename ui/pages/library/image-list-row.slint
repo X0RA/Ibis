@@ -85,18 +85,18 @@ export component ImageListRow inherits Rectangle {
                     vertical-alignment: center;
                     overflow: elide;
                 }
-                if root.image.copy-badge: Rectangle {
-                    width: copy-pill.preferred-width + 10px;
+                if root.image.badge-text != "": Rectangle {
+                    width: badge-pill.preferred-width + 10px;
                     height: 18px;
                     border-radius: 4px;
-                    background: Theme.selected;
+                    background: root.image.badge-text == "Best" ? #0e241a : Theme.selected;
                     border-width: 1px;
-                    border-color: Theme.selected-border;
-                    copy-pill := Text {
+                    border-color: root.image.badge-text == "Best" ? #2e6b4f : Theme.selected-border;
+                    badge-pill := Text {
                         x: 5px;
                         height: parent.height;
-                        text: "Copy";
-                        color: #9ac9ff;
+                        text: root.image.badge-text;
+                        color: root.image.badge-text == "Best" ? #7ee2b8 : #9ac9ff;
                         font-size: 10px;
                         font-weight: 600;
                         vertical-alignment: center;

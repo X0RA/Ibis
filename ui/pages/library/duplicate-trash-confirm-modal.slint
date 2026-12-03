@@ -1,0 +1,122 @@
+import { ToolButton } from "../../components/tool-button.slint";
+import { Icons } from "../../icons.slint";
+import { Theme } from "../../theme.slint";
+
+export component DuplicateTrashConfirmModal inherits Rectangle {
+    in property <int> group-count: 0;
+    in property <int> file-count: 0;
+
+    callback confirm();
+    callback cancel();
+
+    width: 100%;
+    height: 100%;
+    forward-focus: modal-focus;
+
+    public function focus-content() {
+        modal-focus.focus();
+    }
+
+    modal-focus := FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.cancel();
+                return accept;
+            }
+            return reject;
+        }
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: #00000088;
+            TouchArea {
+                clicked => { root.cancel(); }
+            }
+        }
+
+        Rectangle {
+            width: min(460px, root.width - 36px);
+            height: body.preferred-height;
+            x: (root.width - self.width) / 2;
+            y: (root.height - self.height) / 2;
+            background: Theme.surface;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.control-border;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000080;
+            drop-shadow-offset-y: 8px;
+
+            TouchArea { }
+
+            body := VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: LayoutAlignment.start;
+
+                    Rectangle {
+                        width: 22px;
+                        height: 22px;
+                        Image {
+                            width: 18px;
+                            height: 18px;
+                            x: 2px;
+                            y: 2px;
+                            source: Icons.warning;
+                            colorize: Theme.danger;
+                            image-fit: contain;
+                        }
+                    }
+
+                    Text {
+                        min-width: 0px;
+                        horizontal-stretch: 1;
+                        text: root.group-count == 1
+                            ? "Trash every copy in 1 group?"
+                            : "Trash every copy in " + root.group-count + " groups?";
+                        color: Theme.foreground;
+                        font-size: 16px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                Text {
+                    text: "Your current selection includes every file in "
+                        + (root.group-count == 1 ? "1 duplicate group" : root.group-count + " duplicate groups")
+                        + " ("
+                        + root.file-count
+                        + (root.file-count == 1 ? " file" : " files")
+                        + " with no copy kept). Files will be moved to Trash and can be undone, but confirm you meant to remove every copy.";
+                    color: Theme.secondary;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle { horizontal-stretch: 1; }
+                    ToolButton {
+                        text: "Cancel";
+                        chip: true;
+                        clicked => { root.cancel(); }
+                    }
+                    ToolButton {
+                        text: "Move all to Trash";
+                        icon: Icons.trash;
+                        danger: true;
+                        chip: true;
+                        clicked => { root.confirm(); }
+                    }
+                }
+            }
+        }
+    }
+}

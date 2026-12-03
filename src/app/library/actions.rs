@@ -904,6 +904,61 @@ struct ViewerTrashContext {
     stop_ack: Option<std::sync::mpsc::Receiver<()>>,
 }
 
+/// Revalidate affected duplicate group keepers before single-file Trash (context menu,
+/// library Delete key, or viewer Trash) so removing a duplicate never proceeds if its
+/// unselected keeper vanished or changed externally.
+fn validate_single_duplicate_trash(
+    w: &AppWindow,
+    state: &Arc<Mutex<State>>,
+    path: &std::path::Path,
+) -> bool {
+    let changed_count = {
+        let mut s = state.lock().unwrap();
+        if !s.duplicate_mode {
+            return true;
+        }
+        let target = vec![path.to_path_buf()];
+        let State {
+            ref all,
+            ref mut duplicate_report,
+            ref mut duplicate_similar_index,
+            ..
+        } = *s;
+        let count = if let Some(report) = duplicate_report {
+            let changed = report.find_changed_paths_in_affected_groups(&target);
+            if !changed.is_empty() {
+                let existing: std::collections::HashSet<&std::path::Path> =
+                    all.iter().map(|e| e.path.as_path()).collect();
+                report.prune_stale_or_removed(&existing);
+                if let Some(idx) = duplicate_similar_index {
+                    idx.invalidate_stale(&existing);
+                }
+                changed.len()
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if count > 0 {
+            crate::app::duplicates::ui::refresh_empty_hint(&mut s);
+            project_with_selection(w, &mut s, None, None);
+        }
+        count
+    };
+    if changed_count > 0 {
+        notice(
+            w,
+            Err(format!(
+                "{changed_count} {} changed since duplicate scan — review updated groups before trashing",
+                if changed_count == 1 { "file" } else { "files" }
+            )),
+        );
+        return false;
+    }
+    true
+}
+
 fn trash_entry(
     w: &AppWindow,
     s: &Arc<Mutex<State>>,
@@ -913,6 +968,9 @@ fn trash_entry(
     entry: ImageEntry,
     prev_index: Option<usize>,
 ) {
+    if !validate_single_duplicate_trash(w, s, &entry.path) {
+        return;
+    }
     trash_entries(w, s, undo, busy, suppressor, vec![entry], prev_index);
 }
 
@@ -928,6 +986,9 @@ fn trash_from_viewer(
     entry: ImageEntry,
     prev_index: Option<usize>,
 ) {
+    if !validate_single_duplicate_trash(w, s, &entry.path) {
+        return;
+    }
     // Stop playback and decoding to release open file handles (especially on Windows)
     // without closing the viewer back to the gallery.
     viewer.cancel();
