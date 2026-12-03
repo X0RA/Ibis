@@ -1,6 +1,7 @@
 use super::{
     entry::{
-        camera_label, dimensions, display_height, display_width, file_size, has_gps, lens_label,
+        camera_label, codec_label, dimensions, display_height, display_width, file_size, has_gps,
+        lens_label,
     },
     records::Edit,
 };
@@ -22,6 +23,7 @@ pub struct Filter {
     pub camera: String,
     pub lens: String,
     pub format: String,
+    pub codec: String,
     pub size_min: Option<u64>,
     pub size_max: Option<u64>,
     /// 0 = exact (=), 1 = at most (<=), 2 = at least (>=)
@@ -83,6 +85,13 @@ impl Filter {
 
         if !self.format.trim().is_empty() && !e.format.eq_ignore_ascii_case(self.format.trim()) {
             return false;
+        }
+
+        if !self.codec.trim().is_empty() {
+            let needle = self.codec.trim().to_lowercase();
+            if codec_label(e).to_lowercase() != needle {
+                return false;
+            }
         }
 
         if !self.from.is_empty() || !self.to.is_empty() {
@@ -157,12 +166,14 @@ impl Filter {
             let cam = camera_label(e).to_lowercase();
             let lens = lens_label(e).to_lowercase();
             let fmt = e.format.to_lowercase();
+            let codec = codec_label(e).to_lowercase();
             for token in query.split_whitespace() {
                 let tok = token.to_lowercase();
                 if !name.contains(&tok)
                     && !cam.contains(&tok)
                     && !lens.contains(&tok)
                     && !fmt.contains(&tok)
+                    && !codec.contains(&tok)
                 {
                     return false;
                 }
@@ -205,6 +216,9 @@ impl Filter {
             count += 1;
         }
         if !self.format.trim().is_empty() {
+            count += 1;
+        }
+        if !self.codec.trim().is_empty() {
             count += 1;
         }
         if self.size_min.is_some() || self.size_max.is_some() {
@@ -271,6 +285,9 @@ impl Filter {
         }
         if !self.format.trim().is_empty() {
             out.push(("format".into(), self.format.trim().into()));
+        }
+        if !self.codec.trim().is_empty() {
+            out.push(("codec".into(), self.codec.trim().into()));
         }
         if self.size_min.is_some() || self.size_max.is_some() {
             let label = match (self.size_min, self.size_max) {
@@ -441,6 +458,7 @@ pub fn refresh_filter_options(w: &AppWindow, s: &mut State) {
     let cameras = super::catalog::camera_options(&s.all);
     let lenses = super::catalog::lens_options(&s.all);
     let formats = super::catalog::format_options(&s.all);
+    let codecs = super::catalog::codec_options(&s.all);
 
     let cam_idx = if s.filter.camera.is_empty() {
         0
@@ -487,6 +505,21 @@ pub fn refresh_filter_options(w: &AppWindow, s: &mut State) {
                 |i| i + 1,
             )
     };
+    let codec_idx = if s.filter.codec.is_empty() {
+        0
+    } else {
+        codecs
+            .iter()
+            .skip(1)
+            .position(|c| c == &s.filter.codec)
+            .map_or_else(
+                || {
+                    s.filter.codec.clear();
+                    0
+                },
+                |i| i + 1,
+            )
+    };
 
     w.set_camera_options(
         Rc::new(VecModel::from(
@@ -518,6 +551,16 @@ pub fn refresh_filter_options(w: &AppWindow, s: &mut State) {
         .into(),
     );
     w.set_format_index(fmt_idx as i32);
+    w.set_codec_options(
+        Rc::new(VecModel::from(
+            codecs
+                .into_iter()
+                .map(slint::SharedString::from)
+                .collect::<Vec<_>>(),
+        ))
+        .into(),
+    );
+    w.set_codec_index(codec_idx as i32);
 }
 
 fn selected_option(model: slint::ModelRc<slint::SharedString>, index: i32) -> String {
@@ -554,6 +597,7 @@ fn read_filter_from_ui(w: &AppWindow) -> Result<super::catalog::Filter, String> 
         camera: selected_option(w.get_camera_options(), w.get_camera_index()),
         lens: selected_option(w.get_lens_options(), w.get_lens_index()),
         format: selected_option(w.get_format_options(), w.get_format_index()),
+        codec: selected_option(w.get_codec_options(), w.get_codec_index()),
         size_min,
         size_max,
         orientation: w.get_orientation_filter(),
@@ -691,6 +735,7 @@ pub(super) fn wire_filters(
                 "camera" => w.set_camera_index(0),
                 "lens" => w.set_lens_index(0),
                 "format" => w.set_format_index(0),
+                "codec" => w.set_codec_index(0),
                 "size" => {
                     w.set_size_min("".into());
                     w.set_size_max("".into());
@@ -726,6 +771,7 @@ pub(super) fn wire_filters(
             w.set_camera_index(0);
             w.set_lens_index(0);
             w.set_format_index(0);
+            w.set_codec_index(0);
             w.set_size_min("".into());
             w.set_size_max("".into());
             w.set_orientation_filter(0);

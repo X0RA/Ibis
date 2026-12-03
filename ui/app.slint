@@ -7,6 +7,7 @@ import { ImportDevicesPage } from "pages/import/import-devices-page.slint";
 import { ImportBrowserPage } from "pages/import/import-browser-page.slint";
 import { Theme } from "theme.slint";
 import { ImageRow, LibraryBand, DetailRow, DateMark, FilterChip, ContextItem } from "media-types.slint";
+import { OrganizeRecentFolder } from "pages/library/organize-modal.slint";
 import { DeviceInfo, ImportMediaItem, ImportMediaRow, SourceAppChoice } from "pages/import/import-types.slint";
 import { CalendarDate, CalendarLogic } from "components/date-field.slint";
 import { Palette } from "std-widgets.slint";
@@ -16,7 +17,7 @@ import { InfoPanel } from "pages/viewer/info-panel.slint";
 import { ViewerHeader } from "pages/viewer/viewer-header.slint";
 import "assets/fonts/Inter.ttf";
 
-export { ImageRow, LibraryBand, DetailRow, DateMark, FilterChip, ContextItem }
+export { ImageRow, LibraryBand, DetailRow, DateMark, FilterChip, ContextItem, OrganizeRecentFolder }
 export { DeviceInfo, ImportMediaItem, ImportMediaRow, SourceAppChoice, CalendarDate, CalendarLogic }
 
 export component AppWindow inherits Window {
@@ -119,6 +120,8 @@ export component AppWindow inherits Window {
     in-out property <int> lens-index;
     in property <[string]> format-options: ["All formats"];
     in-out property <int> format-index;
+    in property <[string]> codec-options: ["All codecs"];
+    in-out property <int> codec-index;
     in-out property <string> size-min;
     in-out property <string> size-max;
     in-out property <int> orientation-filter;
@@ -174,6 +177,7 @@ export component AppWindow inherits Window {
     in property <int> organize-selected-count: 0;
     in-out property <int> organize-action-mode: 0;
     in property <string> organize-destination;
+    in property <[OrganizeRecentFolder]> organize-recent-destinations;
     in-out property <int> organize-primary-axis: 1;
     in-out property <int> organize-secondary-axis: 0;
     in-out property <int> organize-date-format: 1;
@@ -215,6 +219,7 @@ export component AppWindow inherits Window {
     callback open-organize();
     callback organize-close();
     callback organize-choose-destination();
+    callback organize-select-destination(string);
     callback organize-config-changed();
     callback organize-start();
     callback organize-cancel();
@@ -463,6 +468,7 @@ export component AppWindow inherits Window {
             camera-options: root.camera-options; camera-index <=> root.camera-index;
             lens-options: root.lens-options; lens-index <=> root.lens-index;
             format-options: root.format-options; format-index <=> root.format-index;
+            codec-options: root.codec-options; codec-index <=> root.codec-index;
             size-min <=> root.size-min; size-max <=> root.size-max;
             orientation-filter <=> root.orientation-filter; gps-only <=> root.gps-only;
             pair-files <=> root.pair-files;
@@ -501,6 +507,7 @@ export component AppWindow inherits Window {
             organize-selected-count: root.organize-selected-count;
             organize-action-mode <=> root.organize-action-mode;
             organize-destination: root.organize-destination;
+            organize-recent-destinations: root.organize-recent-destinations;
             organize-primary-axis <=> root.organize-primary-axis;
             organize-secondary-axis <=> root.organize-secondary-axis;
             organize-date-format <=> root.organize-date-format;
@@ -539,6 +546,7 @@ export component AppWindow inherits Window {
             open-organize => { root.open-organize(); }
             organize-close => { root.organize-close(); }
             organize-choose-destination => { root.organize-choose-destination(); }
+            organize-select-destination(path) => { root.organize-select-destination(path); }
             organize-config-changed => { root.organize-config-changed(); }
             organize-start => { root.organize-start(); }
             organize-cancel => { root.organize-cancel(); }

@@ -101,6 +101,10 @@ pub fn lens_options(entries: &[ImageEntry]) -> Vec<String> {
     out
 }
 
+pub fn codec_label(e: &ImageEntry) -> String {
+    crate::media::metadata::codec_label(&e.metadata, &e.format, e.video)
+}
+
 pub fn format_options(entries: &[ImageEntry]) -> Vec<String> {
     let mut set = std::collections::BTreeSet::new();
     for e in entries {
@@ -110,6 +114,19 @@ pub fn format_options(entries: &[ImageEntry]) -> Vec<String> {
         }
     }
     let mut out = vec!["All formats".to_string()];
+    out.extend(set);
+    out
+}
+
+pub fn codec_options(entries: &[ImageEntry]) -> Vec<String> {
+    let mut set = std::collections::BTreeSet::new();
+    for e in entries {
+        let codec = codec_label(e);
+        if !codec.is_empty() {
+            set.insert(codec);
+        }
+    }
+    let mut out = vec!["All codecs".to_string()];
     out.extend(set);
     out
 }
@@ -237,6 +254,10 @@ pub fn detail_rows(entry: &ImageEntry) -> Vec<(String, String)> {
             )
         },
     ));
+    let codec = codec_label(entry);
+    if !codec.is_empty() {
+        rows.push(("Codec".into(), codec));
+    }
     let size = value["FileSize"]
         .as_f64()
         .map(|n| {
@@ -496,6 +517,7 @@ mod tests {
         let rows: std::collections::HashMap<_, _> = detail_rows(&entry).into_iter().collect();
         assert_eq!(rows["Camera"], "Nikon D850");
         assert_eq!(rows["Dimensions"], "8256 × 5504");
+        assert_eq!(rows["Codec"], "JPEG");
         assert_eq!(rows["Size"], "12.4 MB");
         assert_eq!(rows["Aperture"], "f/2.8");
         assert_eq!(rows["Shutter"], "1/250 s");
@@ -598,5 +620,94 @@ mod tests {
         rotated_height_only.orientation = 6; // raw ImageHeight maps to display width
         rotated_height_only.metadata = json!({"ImageHeight": 1920});
         assert!(exact_w.matches(&rotated_height_only, &Edit::default()));
+    }
+
+    #[test]
+    fn codec_filter_distinguishes_video_and_photo_codecs_beyond_extension() {
+        let mut h264_mp4 = e("/a/clip1.mp4", "MP4");
+        h264_mp4.video = true;
+        h264_mp4.metadata = json!({"CompressorID": "avc1"});
+
+        let mut hevc_mp4 = e("/a/clip2.mp4", "MP4");
+        hevc_mp4.video = true;
+        hevc_mp4.metadata = json!({"CompressorID": "hvc1"});
+
+        let mut prores_mov = e("/a/clip3.mov", "MOV");
+        prores_mov.video = true;
+        prores_mov.metadata =
+            json!({"CompressorID": "apch", "CompressorName": "Apple ProRes 422 HQ"});
+
+        let mut heic_photo = e("/a/photo.heic", "HEIC");
+        heic_photo.metadata = json!({"MajorBrand": "heic"});
+
+        let mut avif_photo = e("/a/photo.avif", "AVIF");
+        avif_photo.metadata = json!({"MajorBrand": "avif"});
+
+        let mut tiff_lzw = e("/a/scan.tiff", "TIFF");
+        tiff_lzw.metadata = json!({"IFD0:Compression": "LZW"});
+
+        let mut cr3_raw = e("/a/raw.cr3", "CR3");
+        cr3_raw.metadata = json!({"IFD0:Compression": "JPEG (old-style)", "CompressorID": "CRAW"});
+
+        assert_eq!(codec_label(&h264_mp4), "H.264");
+        assert_eq!(codec_label(&hevc_mp4), "HEVC (H.265)");
+        assert_eq!(codec_label(&prores_mov), "ProRes");
+        assert_eq!(codec_label(&heic_photo), "HEVC (H.265)");
+        assert_eq!(codec_label(&avif_photo), "AV1");
+        assert_eq!(codec_label(&tiff_lzw), "TIFF (LZW)");
+        assert_eq!(codec_label(&cr3_raw), "CR3");
+
+        let opts = codec_options(&[
+            h264_mp4.clone(),
+            hevc_mp4.clone(),
+            prores_mov.clone(),
+            heic_photo.clone(),
+            avif_photo.clone(),
+            tiff_lzw.clone(),
+            cr3_raw.clone(),
+        ]);
+        assert_eq!(
+            opts,
+            vec![
+                "All codecs",
+                "AV1",
+                "CR3",
+                "H.264",
+                "HEVC (H.265)",
+                "ProRes",
+                "TIFF (LZW)"
+            ]
+        );
+
+        let hevc_only = Filter {
+            codec: "HEVC (H.265)".into(),
+            ..Default::default()
+        };
+        assert!(!hevc_only.matches(&h264_mp4, &Edit::default()));
+        assert!(hevc_only.matches(&hevc_mp4, &Edit::default()));
+        assert!(hevc_only.matches(&heic_photo, &Edit::default()));
+        assert_eq!(hevc_only.drawer_filter_count(), 1);
+        assert_eq!(
+            hevc_only.chips(0),
+            vec![("codec".into(), "HEVC (H.265)".into())]
+        );
+
+        // Combining Videos toggle + HEVC codec selects only HEVC videos (not HEIC photos)
+        let hevc_videos = Filter {
+            show_videos: true,
+            codec: "HEVC (H.265)".into(),
+            ..Default::default()
+        };
+        assert!(hevc_videos.matches(&hevc_mp4, &Edit::default()));
+        assert!(!hevc_videos.matches(&heic_photo, &Edit::default()));
+        assert!(!hevc_videos.matches(&h264_mp4, &Edit::default()));
+
+        // Quick search also matches codec labels
+        let search_prores = Filter {
+            search: "prores".into(),
+            ..Default::default()
+        };
+        assert!(search_prores.matches(&prores_mov, &Edit::default()));
+        assert!(!search_prores.matches(&h264_mp4, &Edit::default()));
     }
 }

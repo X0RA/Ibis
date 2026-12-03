@@ -16,6 +16,7 @@ export component LibraryPreview inherits Window {
         {key:"camera",label:"Canon EOS R5"},
         {key:"lens",label:"RF 24-70mm f/2.8L IS USM"},
         {key:"format",label:"CR3"},
+        {key:"codec",label:"HEVC (H.265)"},
         {key:"size",label:"≥ 10 MB"},
         {key:"gps",label:"Has GPS"},
     ];
@@ -61,6 +62,7 @@ export component LibraryPreview inherits Window {
         camera-options:["All cameras","Canon EOS R5","Canon EOS R5 Mark II","FUJIFILM X-S10"]; camera-index:1;
         lens-options:["All lenses","RF 24-70mm f/2.8L IS USM","35mm f/1.4"]; lens-index:1;
         format-options:["All formats","CR3","JPEG","MP4"]; format-index:1;
+        codec-options:["All codecs","AV1","H.264","HEVC (H.265)","JPEG","ProRes"]; codec-index:3;
         size-min:"10"; gps-only:true;
         active-chips:root.demo-chips; drawer-filter-count:8;
         visible-count:2; total-count:248;

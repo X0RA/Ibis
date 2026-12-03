@@ -18,7 +18,7 @@ use std::{
 enum Command {
     Load(String, i64),
     Rotate(i64),
-    Stop,
+    Stop(Option<mpsc::Sender<()>>),
     Pause(bool),
     Seek(f64),
     FrameStep(bool),
@@ -119,11 +119,15 @@ impl Player {
                             }
                             result
                         }
-                        Command::Stop => {
+                        Command::Stop(done) => {
                             expected = None;
                             let _ = events.unobserve_property(id);
                             id = next;
-                            core.command("stop", &[])
+                            let res = core.command("stop", &[]);
+                            if let Some(done) = done {
+                                let _ = done.send(());
+                            }
+                            res
                         }
                         Command::Pause(paused) => {
                             if !paused && core.get_property::<bool>("eof-reached").unwrap_or(false)
@@ -258,7 +262,7 @@ impl Player {
             if window.get_video_error().is_empty() {
                 window.set_video_error("OpenGL video renderer is unavailable".into());
             }
-            self.send(Command::Stop);
+            self.send(Command::Stop(None));
             return;
         }
         window.set_video_error("".into());
@@ -274,7 +278,7 @@ impl Player {
                 window.set_video_error(
                     "Video filename must be valid UTF-8 without NUL characters".into(),
                 );
-                self.send(Command::Stop);
+                self.send(Command::Stop(None));
             }
         }
     }
@@ -283,7 +287,15 @@ impl Player {
     }
     pub fn stop(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
-        self.send(Command::Stop);
+        self.send(Command::Stop(None));
+    }
+    /// Queue a stop command and return a receiver that completes once libmpv
+    /// has finished stopping playback and releasing the file handle.
+    pub fn stop_with_ack(&self) -> mpsc::Receiver<()> {
+        let (tx, rx) = mpsc::channel();
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.send(Command::Stop(Some(tx)));
+        rx
     }
     pub fn pause(&self, value: bool) {
         self.send(Command::Pause(value));

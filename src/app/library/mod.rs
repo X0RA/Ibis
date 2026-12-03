@@ -31,6 +31,7 @@ use std::{
 pub(crate) struct LibraryCtx {
     pub(crate) state: Arc<Mutex<State>>,
     pub(crate) viewer: Rc<viewer::Viewer>,
+    pub(crate) player: Option<Rc<viewer::video::Player>>,
     pub(crate) operation: Rc<Cell<bool>>,
     pub(crate) suppressor: Arc<Mutex<watcher::WatcherSuppressor>>,
     pub(crate) undo: Rc<RefCell<Vec<watcher::UndoAction>>>,
@@ -48,7 +49,7 @@ pub(crate) fn install(
     w: &AppWindow,
     state: Arc<Mutex<State>>,
     viewer: Rc<viewer::Viewer>,
-    _player: Option<Rc<viewer::video::Player>>,
+    player: Option<Rc<viewer::video::Player>>,
 ) -> Runtime {
     let operation = Rc::new(Cell::new(false));
     state.lock().unwrap().filter.pair = true;
@@ -61,6 +62,7 @@ pub(crate) fn install(
     let ctx = LibraryCtx {
         state: state.clone(),
         viewer,
+        player,
         operation: operation.clone(),
         suppressor: Arc::new(Mutex::new(watcher::WatcherSuppressor::default())),
         undo: Rc::new(RefCell::new(Vec::new())),

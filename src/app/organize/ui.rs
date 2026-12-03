@@ -1,6 +1,6 @@
 use super as organize;
 use crate::app::{
-    AppWindow, State, duplicates, file_actions,
+    AppWindow, OrganizeRecentFolder, State, duplicates, file_actions,
     library::{
         LibraryCtx,
         actions::notice,
@@ -22,11 +22,14 @@ use std::{
     time::Duration,
 };
 
+const MAX_RECENT_DESTINATIONS: usize = 6;
+
 pub(crate) struct OrganizeRuntime {
     snapshot_paths: Vec<PathBuf>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
     conflict_gate: Arc<organize::OrganizeConflictGate>,
     last_summary_dest: Option<PathBuf>,
+    recent_destinations: Vec<PathBuf>,
 }
 
 impl Default for OrganizeRuntime {
@@ -36,8 +39,84 @@ impl Default for OrganizeRuntime {
             cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             conflict_gate: organize::OrganizeConflictGate::new(),
             last_summary_dest: None,
+            recent_destinations: Vec::new(),
         }
     }
+}
+
+fn record_recent_destination(recent: &mut Vec<PathBuf>, dir: PathBuf) {
+    if dir.as_os_str().is_empty() {
+        return;
+    }
+    recent.retain(|p| p != &dir);
+    recent.insert(0, dir);
+    recent.truncate(MAX_RECENT_DESTINATIONS);
+}
+
+fn recent_destination_labels(paths: &[PathBuf]) -> Vec<(String, String)> {
+    let mut base_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let bases: Vec<String> = paths
+        .iter()
+        .map(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| p.to_string_lossy().into_owned())
+        })
+        .collect();
+    for base in &bases {
+        *base_counts.entry(base.to_lowercase()).or_default() += 1;
+    }
+
+    let mut parent_labels = Vec::with_capacity(paths.len());
+    let mut parent_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for (path, base) in paths.iter().zip(&bases) {
+        let label = if base_counts.get(&base.to_lowercase()).copied().unwrap_or(0) > 1
+            && let Some(parent) = path
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+        {
+            format!("{parent}/{base}")
+        } else {
+            base.clone()
+        };
+        *parent_counts.entry(label.to_lowercase()).or_default() += 1;
+        parent_labels.push(label);
+    }
+
+    paths
+        .iter()
+        .zip(parent_labels)
+        .map(|(path, label)| {
+            let full = path.to_string_lossy().into_owned();
+            let final_label = if parent_counts
+                .get(&label.to_lowercase())
+                .copied()
+                .unwrap_or(0)
+                > 1
+            {
+                full.clone()
+            } else {
+                label
+            };
+            (full, final_label)
+        })
+        .collect()
+}
+
+fn sync_recent_destinations(w: &AppWindow, recent: &[PathBuf]) {
+    let items: Vec<OrganizeRecentFolder> = recent_destination_labels(recent)
+        .into_iter()
+        .map(|(path, label)| OrganizeRecentFolder {
+            path: path.into(),
+            label: label.into(),
+        })
+        .collect();
+    w.set_organize_recent_destinations(Rc::new(VecModel::from(items)).into());
 }
 
 fn read_organize_config(w: &AppWindow) -> organize::OrganizeConfig {
@@ -266,7 +345,11 @@ pub(crate) fn wire(w: &AppWindow, ctx: &LibraryCtx) {
             if selected_paths.is_empty() {
                 return;
             }
-            org.borrow_mut().snapshot_paths = selected_paths.clone();
+            {
+                let mut rt = org.borrow_mut();
+                rt.snapshot_paths = selected_paths.clone();
+                sync_recent_destinations(&w, &rt.recent_destinations);
+            }
             w.set_organize_selected_count(selected_paths.len() as i32);
             w.set_organize_include_pairs(default_pairs);
             refresh_organize_preview(&w, &s, &selected_paths);
@@ -275,21 +358,49 @@ pub(crate) fn wire(w: &AppWindow, ctx: &LibraryCtx) {
     }
     {
         let weak = w.as_weak();
+        let org = organize_rt.clone();
         w.on_organize_choose_destination(move || {
             let Some(w) = weak.upgrade() else { return };
             let weak_done = w.as_weak();
+            let org_done = org.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let picked = file_actions::choose_folder();
-                let _ = weak_done.upgrade_in_event_loop(move |w| match picked {
-                    Ok(Some(dir)) => {
-                        let dir = crate::paths::canonicalize(&dir).unwrap_or(dir);
-                        w.set_organize_destination(dir.to_string_lossy().as_ref().into());
-                        w.invoke_organize_config_changed();
-                    }
-                    Ok(None) => {}
-                    Err(err) => notice(&w, Err(err)),
-                });
+                let _ = tx.send(file_actions::choose_folder());
             });
+            crate::app::poll_channel_25ms(weak_done, rx, move |w, picked| match picked {
+                Ok(Some(dir)) => {
+                    let dir = crate::paths::canonicalize(&dir).unwrap_or(dir);
+                    {
+                        let mut rt = org_done.borrow_mut();
+                        record_recent_destination(&mut rt.recent_destinations, dir.clone());
+                        sync_recent_destinations(&w, &rt.recent_destinations);
+                    }
+                    w.set_organize_destination(dir.to_string_lossy().as_ref().into());
+                    w.invoke_organize_config_changed();
+                }
+                Ok(None) => {}
+                Err(err) => notice(&w, Err(err)),
+            });
+        });
+    }
+    {
+        let weak = w.as_weak();
+        let org = organize_rt.clone();
+        w.on_organize_select_destination(move |path| {
+            let Some(w) = weak.upgrade() else { return };
+            if path.is_empty() {
+                return;
+            }
+            {
+                let mut rt = org.borrow_mut();
+                record_recent_destination(
+                    &mut rt.recent_destinations,
+                    PathBuf::from(path.as_str()),
+                );
+                sync_recent_destinations(&w, &rt.recent_destinations);
+            }
+            w.set_organize_destination(path);
+            w.invoke_organize_config_changed();
         });
     }
     {
@@ -342,6 +453,8 @@ pub(crate) fn wire(w: &AppWindow, ctx: &LibraryCtx) {
                 rt.cancel = cancel.clone();
                 rt.conflict_gate = gate.clone();
                 rt.last_summary_dest = Some(config.destination.clone());
+                record_recent_destination(&mut rt.recent_destinations, config.destination.clone());
+                sync_recent_destinations(&w, &rt.recent_destinations);
             }
             busy.set(true);
             w.set_organize_completed(0);
@@ -558,5 +671,65 @@ pub(crate) fn wire(w: &AppWindow, ctx: &LibraryCtx) {
                 w.set_undo_confirm_open(false);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_destinations_deduplicate_order_mru_and_cap() {
+        let mut recent = Vec::new();
+        record_recent_destination(&mut recent, PathBuf::new());
+        assert!(recent.is_empty());
+
+        for i in 1..=8 {
+            record_recent_destination(&mut recent, PathBuf::from(format!("/dest/folder-{i}")));
+        }
+        assert_eq!(recent.len(), MAX_RECENT_DESTINATIONS);
+        assert_eq!(recent[0], PathBuf::from("/dest/folder-8"));
+        assert_eq!(recent[5], PathBuf::from("/dest/folder-3"));
+
+        // Re-picking an older entry moves it back to front without duplicating
+        record_recent_destination(&mut recent, PathBuf::from("/dest/folder-5"));
+        assert_eq!(recent.len(), MAX_RECENT_DESTINATIONS);
+        assert_eq!(recent[0], PathBuf::from("/dest/folder-5"));
+        assert_eq!(
+            recent
+                .iter()
+                .filter(|p| *p == &PathBuf::from("/dest/folder-5"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn recent_destination_labels_disambiguate_colliding_folder_names() {
+        let paths = vec![
+            PathBuf::from("/Photos/2026/Keep"),
+            PathBuf::from("/Photos/2025/Keep"),
+            PathBuf::from("/Photos/Archive"),
+        ];
+        let labels = recent_destination_labels(&paths);
+        assert_eq!(
+            labels,
+            vec![
+                ("/Photos/2026/Keep".into(), "2026/Keep".into()),
+                ("/Photos/2025/Keep".into(), "2025/Keep".into()),
+                ("/Photos/Archive".into(), "Archive".into()),
+            ]
+        );
+
+        // Identical parent+leaf falls back to full path
+        let deep = vec![PathBuf::from("/a/same/Keep"), PathBuf::from("/b/same/Keep")];
+        let deep_labels = recent_destination_labels(&deep);
+        assert_eq!(
+            deep_labels,
+            vec![
+                ("/a/same/Keep".into(), "/a/same/Keep".into()),
+                ("/b/same/Keep".into(), "/b/same/Keep".into()),
+            ]
+        );
     }
 }

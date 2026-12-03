@@ -33,11 +33,38 @@ pub fn normalize(record: &mut Value) {
         let Some((group, name)) = key.split_once(':') else {
             continue;
         };
+        let is_empty_str = value.as_str().is_some_and(|s| s.trim().is_empty());
+        if is_empty_str
+            && matches!(
+                name,
+                "CompressorID"
+                    | "CompressorName"
+                    | "VideoCodecID"
+                    | "VideoCodec"
+                    | "VideoEncoding"
+                    | "CodecID"
+            )
+        {
+            continue;
+        }
+        // In Matroska/WebM, audio and subtitle tracks also emit `TrackN:CodecID`
+        // (e.g. `A_OPUS`, `S_TEXT/UTF8`). Skip non-video track IDs so an audio-first
+        // container never shadows the video track's `V_*` codec.
+        if name == "CodecID" && value.as_str().is_some_and(is_non_video_codec_id) {
+            continue;
+        }
         let rank = match (name, group) {
             ("Rating", "XMP-xmp") => 0,
             ("FileType" | "MIMEType", "File") => 0,
             ("FileSize", "System") => 0,
             ("SubSecDateTimeOriginal" | "SubSecCreateDate", "Composite") => 0,
+            ("CodecID", _)
+                if value
+                    .as_str()
+                    .is_some_and(|s| s.trim().to_ascii_uppercase().starts_with("V_")) =>
+            {
+                0
+            }
             (_, "ExifIFD") => 1,
             (_, "IFD0") => 2,
             (_, "GPS") => 3,
@@ -74,6 +101,31 @@ pub fn normalize(record: &mut Value) {
     for (name, (_, value)) in selected {
         tags.insert(name, value);
     }
+    if let Some(brands) = tags.get("CompatibleBrands").cloned() {
+        let normalized = match brands {
+            Value::Array(items) => {
+                let parts: Vec<&str> = items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                Some(parts.join(", "))
+            }
+            Value::String(s) => {
+                let parts: Vec<&str> = s
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                Some(parts.join(", "))
+            }
+            _ => None,
+        };
+        if let Some(text) = normalized {
+            tags.insert("CompatibleBrands".into(), Value::String(text));
+        }
+    }
     if let Some((_, _, width, height)) = dimensions {
         tags.insert("ImageWidth".into(), width);
         tags.insert("ImageHeight".into(), height);
@@ -101,6 +153,257 @@ pub fn normalize(record: &mut Value) {
     {
         tags.insert("FileType".into(), Value::String("WEBP".into()));
     }
+}
+
+fn is_non_video_codec_id(raw: &str) -> bool {
+    let upper = raw.trim().to_ascii_uppercase();
+    upper.starts_with("A_") || upper.starts_with("S_") || upper.starts_with("B_")
+}
+
+fn video_codec_candidates(record: &Value) -> Vec<String> {
+    const VIDEO_KEYS: &[&str] = &[
+        "CompressorID",
+        "VideoCodecID",
+        "VideoCodec",
+        "VideoEncoding",
+        "CodecID",
+        "CompressorName",
+    ];
+    let mut out = Vec::new();
+    let mut push = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || is_non_video_codec_id(trimmed) {
+            return;
+        }
+        if !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    };
+    for key in VIDEO_KEYS {
+        if let Some(raw) = record[key].as_str() {
+            push(raw);
+        }
+        if let Some(map) = record.as_object() {
+            let suffix = format!(":{key}");
+            for (k, v) in map {
+                if k.ends_with(&suffix)
+                    && let Some(raw) = v.as_str()
+                {
+                    push(raw);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn codec_label(record: &Value, format: &str, video: bool) -> String {
+    if video {
+        let candidates = video_codec_candidates(record);
+        for raw in &candidates {
+            if let Some(known) = normalize_video_codec(raw) {
+                return known.to_string();
+            }
+        }
+        if let Some(brands) = record["CompatibleBrands"].as_str() {
+            for brand in brands.split(',').map(str::trim) {
+                if let Some(known) = normalize_video_codec(brand) {
+                    return known.to_string();
+                }
+            }
+        }
+        if let Some(first) = candidates.into_iter().next() {
+            return first;
+        }
+        return String::new();
+    }
+
+    let upper = format.trim().to_ascii_uppercase();
+    match upper.as_str() {
+        "HEIC" | "HEIF" => {
+            if has_brand(record, &["avif", "avis"]) {
+                "AV1".into()
+            } else {
+                "HEVC (H.265)".into()
+            }
+        }
+        "AVIF" => "AV1".into(),
+        "JPEG" | "JPG" => "JPEG".into(),
+        "JXL" => "JPEG XL".into(),
+        "JP2" | "J2K" | "J2C" => "JPEG 2000".into(),
+        "JXR" => "JPEG XR".into(),
+        "WEBP" => "WebP".into(),
+        "PNG" | "APNG" => "PNG".into(),
+        "GIF" => "GIF".into(),
+        "BMP" => "BMP".into(),
+        "TIFF" | "TIF" => {
+            let comp = record["IFD0:Compression"]
+                .as_str()
+                .or_else(|| record["Compression"].as_str())
+                .unwrap_or("")
+                .trim();
+            match normalize_photo_compression(comp) {
+                Some(kind) => format!("TIFF ({kind})"),
+                None => "TIFF".into(),
+            }
+        }
+        "DNG" => {
+            let comp = record["SubIFD:Compression"]
+                .as_str()
+                .or_else(|| record["IFD0:Compression"].as_str())
+                .or_else(|| record["Compression"].as_str())
+                .unwrap_or("")
+                .trim();
+            match normalize_photo_compression(comp) {
+                Some(kind) => format!("DNG ({kind})"),
+                None => "DNG".into(),
+            }
+        }
+        "" => String::new(),
+        _ => format.trim().to_string(),
+    }
+}
+
+fn has_brand(record: &Value, needles: &[&str]) -> bool {
+    if let Some(major) = record["MajorBrand"].as_str() {
+        let lower = major.trim().to_ascii_lowercase();
+        if needles.iter().any(|n| lower == *n) {
+            return true;
+        }
+    }
+    if let Some(brands) = record["CompatibleBrands"].as_str() {
+        for brand in brands.split(',').map(|b| b.trim().to_ascii_lowercase()) {
+            if needles.iter().any(|n| brand == *n) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn normalize_photo_compression(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.contains("jpeg xl") || lower == "jxl" {
+        Some("JPEG XL")
+    } else if lower.contains("lossy jpeg") {
+        Some("Lossy JPEG")
+    } else if lower.contains("jpeg") {
+        Some("JPEG")
+    } else if lower.contains("lzw") {
+        Some("LZW")
+    } else if lower.contains("deflate") || lower.contains("zip") {
+        Some("Deflate")
+    } else if lower.contains("packbits") {
+        Some("PackBits")
+    } else if lower.contains("uncompressed") {
+        Some("Uncompressed")
+    } else {
+        None
+    }
+}
+
+fn normalize_video_codec(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if matches!(
+        lower.as_str(),
+        "avc1" | "avc2" | "avc3" | "avc4" | "avc" | "h264" | "h.264" | "x264" | "v_mpeg4/iso/avc"
+    ) || lower.contains("libx264")
+        || lower.contains("h.264")
+        || lower.contains("h264")
+        || lower.contains("avc coding")
+        || lower.contains("mpeg4/iso/avc")
+    {
+        return Some("H.264");
+    }
+    if matches!(
+        lower.as_str(),
+        "hvc1" | "hev1" | "hevc" | "h265" | "h.265" | "x265" | "v_mpegh/iso/hevc"
+    ) || lower.contains("libx265")
+        || lower.contains("h.265")
+        || lower.contains("h265")
+        || lower.contains("hevc")
+    {
+        return Some("HEVC (H.265)");
+    }
+    if matches!(lower.as_str(), "av01" | "av1" | "v_av1")
+        || lower.contains("libaom")
+        || lower.contains("svtav1")
+        || lower.contains("rav1e")
+        || lower.contains("av01")
+    {
+        return Some("AV1");
+    }
+    if matches!(lower.as_str(), "vp09" | "vp9" | "vp90" | "v_vp9") || lower.contains("vp9") {
+        return Some("VP9");
+    }
+    if matches!(lower.as_str(), "vp08" | "vp8" | "vp80" | "v_vp8") || lower.contains("vp8") {
+        return Some("VP8");
+    }
+    if matches!(
+        lower.as_str(),
+        "apch" | "apcn" | "apcs" | "apco" | "ap4h" | "ap4x" | "v_prores"
+    ) || lower.contains("prores")
+    {
+        return Some("ProRes");
+    }
+    if matches!(lower.as_str(), "avdn" | "dnxhd" | "dnxhr")
+        || lower.contains("dnxhd")
+        || lower.contains("dnxhr")
+    {
+        return Some("DNxHD / DNxHR");
+    }
+    if matches!(
+        lower.as_str(),
+        "mjpa" | "mjpb" | "mjpg" | "dmb1" | "jpeg" | "v_mjpeg"
+    ) || lower.contains("mjpeg")
+        || lower.contains("motion jpeg")
+    {
+        return Some("MJPEG");
+    }
+    if matches!(
+        lower.as_str(),
+        "mp4v" | "fmp4" | "xvid" | "divx" | "dx50" | "v_mpeg4/iso/sp" | "v_mpeg4/iso/asp"
+    ) || lower.contains("mpeg-4")
+        || lower.contains("mpeg4")
+    {
+        return Some("MPEG-4");
+    }
+    if matches!(
+        lower.as_str(),
+        "mp2v" | "mpg2" | "mpeg" | "m2v1" | "v_mpeg2"
+    ) || lower.contains("mpeg-2")
+        || lower.contains("mpeg2")
+    {
+        return Some("MPEG-2");
+    }
+    if matches!(lower.as_str(), "mpg1" | "v_mpeg1")
+        || lower.contains("mpeg-1")
+        || lower.contains("mpeg1")
+    {
+        return Some("MPEG-1");
+    }
+    if matches!(
+        lower.as_str(),
+        "dvc" | "dvcp" | "dvpp" | "dvhp" | "dvsd" | "dv5n" | "dv5p"
+    ) {
+        return Some("DV");
+    }
+    if matches!(lower.as_str(), "theo" | "v_theora") || lower.contains("theora") {
+        return Some("Theora");
+    }
+    if matches!(lower.as_str(), "vp6" | "vp6f" | "vp6a") {
+        return Some("VP6");
+    }
+    if matches!(lower.as_str(), "wmv1" | "wmv2" | "wmv3" | "wvc1" | "vc-1") {
+        return Some("VC-1 / WMV");
+    }
+    None
 }
 
 pub fn capture_date(record: &Value) -> Option<(DateTime<Utc>, &'static str)> {
@@ -155,7 +458,7 @@ pub fn parse_date(text: &str, offset: Option<&str>) -> Option<DateTime<Utc>> {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize;
+    use super::{codec_label, normalize};
     use serde_json::json;
 
     #[test]
@@ -173,5 +476,18 @@ mod tests {
             normalize(&mut record);
             assert_eq!(record["FileType"], "WEBP", "label: {label}");
         }
+    }
+
+    #[test]
+    fn audio_first_matroska_selects_video_codec_over_audio_track() {
+        let mut record = json!({
+            "File:FileType": "WEBM",
+            "File:MIMEType": "video/webm",
+            "Track1:CodecID": "A_OPUS",
+            "Track2:CodecID": "V_VP9"
+        });
+        normalize(&mut record);
+        assert_eq!(record["CodecID"], "V_VP9");
+        assert_eq!(codec_label(&record, "WEBM", true), "VP9");
     }
 }

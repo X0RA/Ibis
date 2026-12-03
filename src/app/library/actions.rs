@@ -15,6 +15,7 @@ use crate::app::{
         apply_moved_paths_in_state, remove_paths_from_state, resolve_entry_by_path,
         restore_entries_in_state,
     },
+    viewer::{self, video},
 };
 use crate::media::ImageEntry;
 use slint::ComponentHandle;
@@ -33,6 +34,7 @@ pub(super) fn wire_actions(w: &AppWindow, ctx: &LibraryCtx) {
     let undo = &ctx.undo;
     let clipboard = &ctx.clipboard;
     let viewer = &ctx.viewer;
+    let player = &ctx.player;
     {
         let weak = w.as_weak();
         let s = state.clone();
@@ -221,6 +223,7 @@ pub(super) fn wire_actions(w: &AppWindow, ctx: &LibraryCtx) {
         let clipboard = clipboard.clone();
         let suppressor = suppressor.clone();
         let viewer = viewer.clone();
+        let player = player.clone();
         w.on_action(move |action| {
             let Some(w) = weak.upgrade() else { return };
             let action = action.as_str();
@@ -437,6 +440,7 @@ pub(super) fn wire_actions(w: &AppWindow, ctx: &LibraryCtx) {
                 let s_done = s.clone();
                 let undo_done = undo.clone();
                 let busy_done = busy.clone();
+                let viewer_done = viewer.clone();
                 let sup_worker = suppressor.clone();
                 let all_paths: Vec<PathBuf> =
                     batch.iter().map(|r| r.entry.path.clone()).collect();
@@ -473,11 +477,45 @@ pub(super) fn wire_actions(w: &AppWindow, ctx: &LibraryCtx) {
                             restored_in_folder.push((record.entry, record.edit));
                         }
                     }
+                    let mut restored_viewer_idx = None;
+                    let mut restored_exact_entry = None;
                     if !restored_in_folder.is_empty() {
                         let mut s = s_done.lock().unwrap();
                         restore_entries_in_state(&mut s, restored_in_folder);
                         refresh_filter_options(&w, &mut s);
-                        project_with_selection(&w, &mut s, last_path, None);
+                        project_with_selection(&w, &mut s, last_path.clone(), None);
+                        if w.get_viewer_open() && !w.get_viewer_from_import() {
+                            restored_viewer_idx = s.selected;
+                            if let Some(ref target) = last_path
+                                && let Some(idx) = restored_viewer_idx
+                                && s.entries.get(idx).is_some_and(|e| &e.path != target)
+                            {
+                                restored_exact_entry =
+                                    s.all.iter().find(|e| &e.path == target).cloned();
+                            }
+                        }
+                    }
+                    if let Some(idx) = restored_viewer_idx {
+                        w.invoke_open_photo(idx as i32);
+                        // If the restored file is a hidden paired RAW, switch the viewer back to
+                        // that exact RAW entry rather than leaving it on the paired JPEG row.
+                        if let Some(exact) = restored_exact_entry {
+                            let mut s = s_done.lock().unwrap();
+                            s.active = Some(exact.path.clone());
+                            selection(&w, &mut s, &exact);
+                            w.set_photo_title(
+                                exact
+                                    .path
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .as_ref()
+                                    .into(),
+                            );
+                            w.set_photo_revision(w.get_photo_revision().wrapping_add(1));
+                            viewer_done.open(&w, &exact, vec![], w.get_full_quality());
+                            w.invoke_focus_viewer();
+                        }
                     }
                     if !remaining.is_empty() {
                         remaining.reverse();
@@ -502,12 +540,36 @@ pub(super) fn wire_actions(w: &AppWindow, ctx: &LibraryCtx) {
                 return;
             }
             if action == "trash" {
-                if !w.get_viewer_open() && s.lock().unwrap().selection.active {
+                let in_viewer = w.get_viewer_open();
+                if !in_viewer && s.lock().unwrap().selection.active {
                     return;
                 }
                 let Some(entry) = entry else { return };
-                let prev_index = usize::try_from(w.get_library_selection()).ok();
-                trash_entry(&w, &s, &undo, &busy, &suppressor, entry, prev_index);
+                let prev_index = {
+                    let st = s.lock().unwrap();
+                    if in_viewer {
+                        st.selected
+                            .or_else(|| st.positions.get(&entry.path).copied())
+                            .or_else(|| usize::try_from(w.get_library_selection()).ok())
+                    } else {
+                        usize::try_from(w.get_library_selection()).ok()
+                    }
+                };
+                if in_viewer {
+                    trash_from_viewer(
+                        &w,
+                        &s,
+                        &undo,
+                        &busy,
+                        &suppressor,
+                        &viewer,
+                        player.as_deref(),
+                        entry,
+                        prev_index,
+                    );
+                } else {
+                    trash_entry(&w, &s, &undo, &busy, &suppressor, entry, prev_index);
+                }
                 return;
             }
             if action == "move-rejected" {
@@ -736,6 +798,43 @@ fn copy_text_to_clipboard(
         .map_err(|e| e.to_string())
 }
 
+fn next_viewer_index_after_trash(
+    old_entries: &[PathBuf],
+    old_index: Option<usize>,
+    new_entries: &[PathBuf],
+    fallback_index: Option<usize>,
+) -> Option<usize> {
+    if new_entries.is_empty() {
+        return None;
+    }
+    if let Some(idx) = old_index {
+        let positions: std::collections::HashMap<&std::path::Path, usize> = new_entries
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.as_path(), i))
+            .collect();
+        for path in old_entries.iter().skip(idx.saturating_add(1)) {
+            if let Some(&new_idx) = positions.get(path.as_path()) {
+                return Some(new_idx);
+            }
+        }
+        for path in old_entries.iter().take(idx).rev() {
+            if let Some(&new_idx) = positions.get(path.as_path()) {
+                return Some(new_idx);
+            }
+        }
+    }
+    Some(fallback_index.unwrap_or(0).min(new_entries.len() - 1))
+}
+
+struct ViewerTrashContext {
+    target_path: PathBuf,
+    old_entries: Vec<PathBuf>,
+    old_index: Option<usize>,
+    viewer: Rc<viewer::Viewer>,
+    stop_ack: Option<std::sync::mpsc::Receiver<()>>,
+}
+
 fn trash_entry(
     w: &AppWindow,
     s: &Arc<Mutex<State>>,
@@ -748,6 +847,55 @@ fn trash_entry(
     trash_entries(w, s, undo, busy, suppressor, vec![entry], prev_index);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn trash_from_viewer(
+    w: &AppWindow,
+    s: &Arc<Mutex<State>>,
+    undo: &Rc<RefCell<Vec<UndoAction>>>,
+    busy: &Rc<std::cell::Cell<bool>>,
+    suppressor: &Arc<Mutex<WatcherSuppressor>>,
+    viewer: &Rc<viewer::Viewer>,
+    player: Option<&video::Player>,
+    entry: ImageEntry,
+    prev_index: Option<usize>,
+) {
+    // Stop playback and decoding to release open file handles (especially on Windows)
+    // without closing the viewer back to the gallery.
+    viewer.cancel();
+    let stop_ack = if entry.video || w.get_is_video() {
+        player.map(video::Player::stop_with_ack)
+    } else {
+        if let Some(player) = player {
+            player.stop();
+        }
+        None
+    };
+    let old_entries: Vec<PathBuf> = s
+        .lock()
+        .unwrap()
+        .entries
+        .iter()
+        .map(|e| e.path.clone())
+        .collect();
+    let viewer_ctx = ViewerTrashContext {
+        target_path: entry.path.clone(),
+        old_entries,
+        old_index: prev_index,
+        viewer: viewer.clone(),
+        stop_ack,
+    };
+    trash_entries_inner(
+        w,
+        s,
+        undo,
+        busy,
+        suppressor,
+        vec![entry],
+        prev_index,
+        Some(viewer_ctx),
+    );
+}
+
 pub(super) fn trash_entries(
     w: &AppWindow,
     s: &Arc<Mutex<State>>,
@@ -757,13 +905,28 @@ pub(super) fn trash_entries(
     entries: Vec<ImageEntry>,
     prev_index: Option<usize>,
 ) {
+    trash_entries_inner(w, s, undo, busy, suppressor, entries, prev_index, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trash_entries_inner(
+    w: &AppWindow,
+    s: &Arc<Mutex<State>>,
+    undo: &Rc<RefCell<Vec<UndoAction>>>,
+    busy: &Rc<std::cell::Cell<bool>>,
+    suppressor: &Arc<Mutex<WatcherSuppressor>>,
+    entries: Vec<ImageEntry>,
+    prev_index: Option<usize>,
+    mut viewer_ctx: Option<ViewerTrashContext>,
+) {
     if entries.is_empty() {
         return;
     }
     w.set_slideshow(false);
-    if w.get_viewer_open() {
+    if viewer_ctx.is_none() && w.get_viewer_open() {
         w.invoke_close_photo();
     }
+    let stop_ack = viewer_ctx.as_mut().and_then(|ctx| ctx.stop_ack.take());
     let current_folder = PathBuf::from(w.get_folder().as_str());
     let items_with_edits: Vec<(ImageEntry, Option<Edit>)> = {
         let s = s.lock().unwrap();
@@ -785,15 +948,33 @@ pub(super) fn trash_entries(
     let undo = undo.clone();
     let busy = busy.clone();
     let guard = SuppressGuard::new(suppressor.clone(), all_paths, WATCH_SUPPRESS_TTL);
+    let retry_open_handles = viewer_ctx.is_some();
     // The filesystem work runs off the UI thread; its result owns the undo records.
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _guard = guard;
+        if let Some(ack) = stop_ack {
+            let _ = ack.recv_timeout(Duration::from_secs(2));
+        }
         let mut trashed = Vec::new();
         let mut vanished = Vec::new();
         let mut errors = Vec::new();
         for (entry, edit) in items_with_edits {
-            match file_actions::trash_file(&entry.path) {
+            let mut result = file_actions::trash_file(&entry.path);
+            if retry_open_handles && result.is_err() && entry.path.exists() {
+                // Allow any cancelled photo/video worker a brief window to close its file handle.
+                for _ in 0..3 {
+                    std::thread::sleep(Duration::from_millis(50));
+                    if !entry.path.exists() {
+                        break;
+                    }
+                    result = file_actions::trash_file(&entry.path);
+                    if result.is_ok() {
+                        break;
+                    }
+                }
+            }
+            match result {
                 Ok(items) => trashed.push(TrashUndoEntry {
                     items,
                     entry,
@@ -810,6 +991,11 @@ pub(super) fn trash_entries(
         }
         let _ = tx.send((trashed, vanished, errors));
     });
+    enum ViewerPostTrash {
+        OpenIndex(usize),
+        ReloadPhoto(ImageEntry),
+        Close,
+    }
     crate::app::poll_channel_25ms(weak, rx, move |w, (trashed, vanished, errors)| {
         busy.set(false);
         let mut removed_paths: Vec<PathBuf> =
@@ -819,11 +1005,67 @@ pub(super) fn trash_entries(
         if !trashed.is_empty() {
             undo.borrow_mut().push(UndoAction::Trash(trashed));
         }
-        if !removed_paths.is_empty() {
+        let mut viewer_for_reload = None;
+        let viewer_action = if let Some(ctx) = viewer_ctx {
             let mut s = s.lock().unwrap();
-            if remove_paths_from_state(&mut s, &removed_paths) {
+            let still_on_target = s.active.as_ref() == Some(&ctx.target_path);
+            let removed_any = !removed_paths.is_empty();
+            if removed_any && remove_paths_from_state(&mut s, &removed_paths) {
                 refresh_filter_options(&w, &mut s);
-                project_with_selection(&w, &mut s, None, prev_index);
+                let preferred = if w.get_viewer_open() && !still_on_target {
+                    s.active.clone()
+                } else {
+                    None
+                };
+                project_with_selection(&w, &mut s, preferred, prev_index);
+            }
+            if w.get_viewer_open() && !w.get_viewer_from_import() && still_on_target {
+                if removed_any {
+                    let new_paths: Vec<PathBuf> =
+                        s.entries.iter().map(|e| e.path.clone()).collect();
+                    match next_viewer_index_after_trash(
+                        &ctx.old_entries,
+                        ctx.old_index,
+                        &new_paths,
+                        prev_index,
+                    ) {
+                        Some(idx) => Some(ViewerPostTrash::OpenIndex(idx)),
+                        None => Some(ViewerPostTrash::Close),
+                    }
+                } else if w.get_is_video() {
+                    s.selected.map(ViewerPostTrash::OpenIndex)
+                } else if w.get_photo_loading() {
+                    viewer_for_reload = Some(ctx.viewer);
+                    s.all
+                        .iter()
+                        .find(|e| e.path == ctx.target_path)
+                        .cloned()
+                        .map(ViewerPostTrash::ReloadPhoto)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            if !removed_paths.is_empty() {
+                let mut s = s.lock().unwrap();
+                if remove_paths_from_state(&mut s, &removed_paths) {
+                    refresh_filter_options(&w, &mut s);
+                    project_with_selection(&w, &mut s, None, prev_index);
+                }
+            }
+            None
+        };
+        if let Some(action) = viewer_action {
+            match action {
+                ViewerPostTrash::OpenIndex(idx) => w.invoke_open_photo(idx as i32),
+                ViewerPostTrash::ReloadPhoto(entry) => {
+                    if let Some(viewer) = viewer_for_reload {
+                        viewer.open(&w, &entry, vec![], w.get_full_quality());
+                    }
+                }
+                ViewerPostTrash::Close => w.invoke_close_photo(),
             }
         }
         let shortcut = if cfg!(target_os = "macos") {
@@ -851,4 +1093,56 @@ pub(super) fn trash_entries(
             notice(&w, Err(first_err));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_viewer_index_after_trash;
+    use std::path::PathBuf;
+
+    fn paths(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn viewer_trash_advances_to_next_item_clamps_at_end_and_closes_when_empty() {
+        let old = paths(&["a", "b", "c", "d"]);
+        // Middle item removed: advances to "c" (index 1)
+        assert_eq!(
+            next_viewer_index_after_trash(&old, Some(1), &paths(&["a", "c", "d"]), Some(1)),
+            Some(1)
+        );
+        // First item removed: advances to "b" (index 0)
+        assert_eq!(
+            next_viewer_index_after_trash(&old, Some(0), &paths(&["b", "c", "d"]), Some(0)),
+            Some(0)
+        );
+        // Last item removed: falls back to previous surviving item "c" (index 2)
+        assert_eq!(
+            next_viewer_index_after_trash(&old, Some(3), &paths(&["a", "b", "c"]), Some(3)),
+            Some(2)
+        );
+        // Duplicate mode: groups [a, b] and [c, d]; trashing "b" also prunes singleton "a" -> [c, d].
+        // Must open "c" (index 0), not skip to "d" (index 1).
+        assert_eq!(
+            next_viewer_index_after_trash(&old, Some(1), &paths(&["c", "d"]), Some(1)),
+            Some(0)
+        );
+        // Duplicate mode at end: trashing "d" also prunes singleton "c" -> [a, b].
+        // Must fall back to nearest surviving predecessor "b" (index 1).
+        assert_eq!(
+            next_viewer_index_after_trash(&old, Some(3), &paths(&["a", "b"]), Some(3)),
+            Some(1)
+        );
+        // Only item removed: returns None so viewer closes back to gallery
+        assert_eq!(
+            next_viewer_index_after_trash(&paths(&["a"]), Some(0), &[], Some(0)),
+            None
+        );
+        // Unknown previous index falls back to first remaining item
+        assert_eq!(
+            next_viewer_index_after_trash(&[], None, &paths(&["x", "y"]), None),
+            Some(0)
+        );
+    }
 }

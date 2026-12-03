@@ -5,6 +5,11 @@ import { ToolButton } from "../../components/tool-button.slint";
 import { Icons } from "../../icons.slint";
 import { Theme } from "../../theme.slint";
 
+export struct OrganizeRecentFolder {
+    path: string,
+    label: string,
+}
+
 export component OrganizeModal inherits Rectangle {
     // 0 = hidden, 1 = setup, 2 = running progress, 3 = conflict, 4 = summary
     in property <int> phase: 0;
@@ -13,6 +18,7 @@ export component OrganizeModal inherits Rectangle {
     in property <int> selected-count: 0;
     in-out property <int> action-mode: 0; // 0 = Move, 1 = Copy
     in property <string> destination;
+    in property <[OrganizeRecentFolder]> recent-destinations;
     in-out property <int> primary-axis: 1;
     in-out property <int> secondary-axis: 0;
     in-out property <int> date-format: 1;
@@ -46,6 +52,7 @@ export component OrganizeModal inherits Rectangle {
     // Callbacks
     callback close();
     callback choose-destination();
+    callback select-destination(string);
     callback config-changed();
     callback start();
     callback cancel();
@@ -263,6 +270,40 @@ export component OrganizeModal inherits Rectangle {
                                             chip: true;
                                             height: 30px;
                                             clicked => { root.choose-destination(); }
+                                        }
+                                    }
+                                    if root.recent-destinations.length > 0: HorizontalLayout {
+                                        height: 26px;
+                                        spacing: 6px;
+                                        Text {
+                                            text: "Recent:";
+                                            color: Theme.muted;
+                                            font-size: 11px;
+                                            vertical-alignment: center;
+                                        }
+                                        recent-scroll := ScrollView {
+                                            horizontal-stretch: 1;
+                                            height: 26px;
+                                            horizontal-scrollbar-policy: as-needed;
+                                            vertical-scrollbar-policy: always-off;
+                                            content-width: max(self.visible-width, recent-row.preferred-width);
+                                            content-height: self.visible-height;
+                                            recent-row := HorizontalLayout {
+                                                y: (recent-scroll.visible-height - 24px) / 2;
+                                                height: 24px;
+                                                spacing: 6px;
+                                                alignment: LayoutAlignment.start;
+                                                for item in root.recent-destinations: ToolButton {
+                                                    text: item.label;
+                                                    label: item.path;
+                                                    icon: Icons.folder;
+                                                    chip: true;
+                                                    height: 24px;
+                                                    content-inset: 8px;
+                                                    active: item.path == root.destination;
+                                                    clicked => { root.select-destination(item.path); }
+                                                }
+                                            }
                                         }
                                     }
                                 }

@@ -344,6 +344,13 @@ mod tests {
                 "Rating",
                 "MIMEType",
                 "FileType",
+                "CompressorID",
+                "CompressorName",
+                "VideoCodecID",
+                "VideoCodec",
+                "VideoEncoding",
+                "CodecID",
+                "CompatibleBrands",
                 "Orientation",
                 "SubSecDateTimeOriginal",
                 "DateTimeOriginal",
@@ -363,6 +370,11 @@ mod tests {
                 (a.date, a.source, a.orientation, a.video),
                 (b.date, b.source, b.orientation, b.video),
                 "{name}"
+            );
+            assert_eq!(
+                metadata::codec_label(&a.metadata, &a.format, a.video),
+                metadata::codec_label(&b.metadata, &b.format, b.video),
+                "{name} codec_label"
             );
             if name == "raw/Nikon_D2H.nef" {
                 assert_eq!(a.metadata["ImageWidth"], 2496);
@@ -584,7 +596,128 @@ mod tests {
         assert_eq!(report.images.len(), 1);
         assert!(report.images[0].video);
         assert_eq!(report.images[0].format, "MP4");
+        assert_eq!(
+            metadata::codec_label(
+                &report.images[0].metadata,
+                &report.images[0].format,
+                report.images[0].video
+            ),
+            "H.264"
+        );
         assert_eq!(report.images[0].path, path);
+    }
+
+    #[test]
+    fn video_codecs_match_across_rust_and_external_exiftool() {
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [
+            ("h264.mp4", "libx264", "H.264"),
+            ("hevc.mp4", "libx265", "HEVC (H.265)"),
+            ("prores.mov", "prores_ks", "ProRes"),
+            ("mjpeg.avi", "mjpeg", "MJPEG"),
+            ("vp9.webm", "libvpx-vp9", "VP9"),
+        ];
+        let mut generated = Vec::new();
+        for (file, encoder, expected) in cases {
+            let out = dir.path().join(file);
+            let status = std::process::Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=blue:s=64x64:d=0.1",
+                    "-frames:v",
+                    "1",
+                    "-c:v",
+                    encoder,
+                ])
+                .arg(&out)
+                .status();
+            if status.is_ok_and(|s| s.success()) && out.exists() {
+                generated.push((out, expected));
+            }
+        }
+        // Also generate an audio-first WebM (Track 1 = Opus audio, Track 2 = VP9 video)
+        // to ensure audio track CodecID never shadows the video codec.
+        let audio_first = dir.path().join("audio_first_vp9.webm");
+        let af_status = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=48000:cl=mono:d=0.1",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=64x64:d=0.1",
+                "-map",
+                "0:a",
+                "-map",
+                "1:v",
+                "-frames:v",
+                "1",
+                "-c:a",
+                "libopus",
+                "-c:v",
+                "libvpx-vp9",
+            ])
+            .arg(&audio_first)
+            .status();
+        if af_status.is_ok_and(|s| s.success()) && audio_first.exists() {
+            generated.push((audio_first, "VP9"));
+        }
+        assert!(
+            !generated.is_empty(),
+            "ffmpeg did not produce any test video clips"
+        );
+        let reader = metadata::rust_reader::Reader::new();
+        for (path, expected) in generated {
+            let mut auto_report = ScanReport::default();
+            inspect_batch(std::slice::from_ref(&path), &mut auto_report, &reader).unwrap();
+            let mut ext_report = ScanReport::default();
+            inspect_exiftool_batch(std::slice::from_ref(&path), &mut ext_report).unwrap();
+            let auto_entry = auto_report
+                .images
+                .first()
+                .unwrap_or_else(|| panic!("Auto scan missed {}", path.display()));
+            let ext_entry = ext_report
+                .images
+                .first()
+                .unwrap_or_else(|| panic!("ExifTool scan missed {}", path.display()));
+            let auto_codec =
+                metadata::codec_label(&auto_entry.metadata, &auto_entry.format, auto_entry.video);
+            let ext_codec =
+                metadata::codec_label(&ext_entry.metadata, &ext_entry.format, ext_entry.video);
+            assert_eq!(
+                auto_codec,
+                expected,
+                "Auto reader codec mismatch for {} (metadata: {})",
+                path.display(),
+                auto_entry.metadata
+            );
+            assert_eq!(
+                ext_codec,
+                expected,
+                "ExifTool codec mismatch for {} (metadata: {})",
+                path.display(),
+                ext_entry.metadata
+            );
+        }
     }
 
     #[test]

@@ -12,7 +12,7 @@ import { ImageListRow, ListColumns } from "image-list-row.slint";
 import { KeybindsModal } from "keybinds-modal.slint";
 import { LibraryContextMenu } from "library-context-menu.slint";
 import { LibraryQuickFilterBar, LibraryFilterDrawer, LibraryActiveChipsBar } from "library-filters.slint";
-import { OrganizeModal } from "organize-modal.slint";
+import { OrganizeModal, OrganizeRecentFolder } from "organize-modal.slint";
 import { ScanProgress } from "scan-progress.slint";
 import { SelectionBar } from "selection-bar.slint";
 import { Thumbnail } from "thumbnail.slint";
@@ -59,6 +59,8 @@ export component LibraryPage inherits Rectangle {
     in-out property <int> lens-index;
     in property <[string]> format-options: ["All formats"];
     in-out property <int> format-index;
+    in property <[string]> codec-options: ["All codecs"];
+    in-out property <int> codec-index;
     in-out property <string> size-min;
     in-out property <string> size-max;
     in-out property <int> orientation-filter;
@@ -97,6 +99,7 @@ export component LibraryPage inherits Rectangle {
     in property <int> organize-selected-count: 0;
     in-out property <int> organize-action-mode: 0;
     in property <string> organize-destination;
+    in property <[OrganizeRecentFolder]> organize-recent-destinations;
     in-out property <int> organize-primary-axis: 1;
     in-out property <int> organize-secondary-axis: 0;
     in-out property <int> organize-date-format: 1;
@@ -179,6 +182,7 @@ export component LibraryPage inherits Rectangle {
     callback open-organize();
     callback organize-close();
     callback organize-choose-destination();
+    callback organize-select-destination(string);
     callback organize-config-changed();
     callback organize-start();
     callback organize-cancel();
@@ -462,6 +466,8 @@ export component LibraryPage inherits Rectangle {
                 lens-index <=> root.lens-index;
                 format-options: root.format-options;
                 format-index <=> root.format-index;
+                codec-options: root.codec-options;
+                codec-index <=> root.codec-index;
                 size-min <=> root.size-min;
                 size-max <=> root.size-max;
                 orientation-filter <=> root.orientation-filter;
@@ -654,6 +660,7 @@ export component LibraryPage inherits Rectangle {
         selected-count: root.organize-selected-count;
         action-mode <=> root.organize-action-mode;
         destination: root.organize-destination;
+        recent-destinations: root.organize-recent-destinations;
         primary-axis <=> root.organize-primary-axis;
         secondary-axis <=> root.organize-secondary-axis;
         date-format <=> root.organize-date-format;
@@ -679,6 +686,7 @@ export component LibraryPage inherits Rectangle {
         summary-error: root.organize-summary-error;
         close => { root.organize-close(); keys.focus(); }
         choose-destination => { root.organize-choose-destination(); }
+        select-destination(path) => { root.organize-select-destination(path); }
         config-changed => { root.organize-config-changed(); }
         start => { root.organize-start(); }
         cancel => { root.organize-cancel(); }

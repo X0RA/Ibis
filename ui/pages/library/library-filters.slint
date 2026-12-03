@@ -268,10 +268,12 @@ component GearFormatGroup inherits VerticalLayout {
     in-out property <int> lens-index;
     in property <[string]> format-options;
     in-out property <int> format-index;
+    in property <[string]> codec-options;
+    in-out property <int> codec-index;
     callback apply-filter();
     horizontal-stretch: 1;
     spacing: 5px;
-    Text { text: "GEAR & FORMAT"; color: Theme.muted; font-size: 10px; font-weight: 600; letter-spacing: 0.6px; }
+    Text { text: "GEAR, FORMAT & CODEC"; color: Theme.muted; font-size: 10px; font-weight: 600; letter-spacing: 0.6px; }
     HorizontalLayout {
         height: 28px;
         spacing: 6px;
@@ -296,6 +298,14 @@ component GearFormatGroup inherits VerticalLayout {
             model: root.format-options;
             current-index <=> root.format-index;
             active: root.format-index > 0;
+            flexible: true;
+            selected(_) => { root.apply-filter(); }
+        }
+        Choice {
+            label: "Codec filter";
+            model: root.codec-options;
+            current-index <=> root.codec-index;
+            active: root.codec-index > 0;
             flexible: true;
             selected(_) => { root.apply-filter(); }
         }
@@ -415,7 +425,7 @@ export component LibraryQuickFilterBar inherits Rectangle {
             min-width: 120px;
             icon: Icons.search;
             show-clear: true;
-            placeholder: "Search filename, camera, lens…";
+            placeholder: "Search filename, camera, lens, codec…";
             label: "Search library";
             text <=> root.search-filter;
             edited(_) => { root.schedule-filter(); }
@@ -458,6 +468,8 @@ export component LibraryFilterDrawer inherits Rectangle {
     in-out property <int> lens-index;
     in property <[string]> format-options: ["All formats"];
     in-out property <int> format-index;
+    in property <[string]> codec-options: ["All codecs"];
+    in-out property <int> codec-index;
     in-out property <string> size-min;
     in-out property <string> size-max;
     in-out property <int> orientation-filter;
@@ -467,8 +479,8 @@ export component LibraryFilterDrawer inherits Rectangle {
     callback schedule-filter();
     callback apply-date-preset(int);
 
-    private property <bool> wide-drawer: root.width >= 1080px;
-    private property <bool> medium-drawer: root.width >= 760px && root.width < 1080px;
+    private property <bool> wide-drawer: root.width >= 1180px;
+    private property <bool> medium-drawer: root.width >= 760px && root.width < 1180px;
 
     background: Theme.background;
     height: min(drawer-content.preferred-height, max(96px, root.max-drawer-height)) + 1px;
@@ -527,6 +539,8 @@ export component LibraryFilterDrawer inherits Rectangle {
                         lens-index <=> root.lens-index;
                         format-options: root.format-options;
                         format-index <=> root.format-index;
+                        codec-options: root.codec-options;
+                        codec-index <=> root.codec-index;
                         apply-filter => { root.apply-filter(); }
                     }
                     DrawerDivider { }
@@ -541,7 +555,7 @@ export component LibraryFilterDrawer inherits Rectangle {
                 }
             }
 
-            // Medium (760px..1080px): 3 compact rows
+            // Medium (760px..1180px): 4 compact rows (no horizontal squeeze on 4 dropdowns)
             if root.medium-drawer: VerticalLayout {
                 spacing: 10px;
                 HorizontalLayout {
@@ -570,26 +584,24 @@ export component LibraryFilterDrawer inherits Rectangle {
                     apply-filter => { root.apply-filter(); }
                     apply-date-preset(p) => { root.apply-date-preset(p); }
                 }
-                HorizontalLayout {
-                    spacing: 12px;
-                    GearFormatGroup {
-                        camera-options: root.camera-options;
-                        camera-index <=> root.camera-index;
-                        lens-options: root.lens-options;
-                        lens-index <=> root.lens-index;
-                        format-options: root.format-options;
-                        format-index <=> root.format-index;
-                        apply-filter => { root.apply-filter(); }
-                    }
-                    DrawerDivider { }
-                    FileSizeTraitsGroup {
-                        size-min <=> root.size-min;
-                        size-max <=> root.size-max;
-                        orientation-filter <=> root.orientation-filter;
-                        gps-only <=> root.gps-only;
-                        apply-filter => { root.apply-filter(); }
-                        schedule-filter => { root.schedule-filter(); }
-                    }
+                GearFormatGroup {
+                    camera-options: root.camera-options;
+                    camera-index <=> root.camera-index;
+                    lens-options: root.lens-options;
+                    lens-index <=> root.lens-index;
+                    format-options: root.format-options;
+                    format-index <=> root.format-index;
+                    codec-options: root.codec-options;
+                    codec-index <=> root.codec-index;
+                    apply-filter => { root.apply-filter(); }
+                }
+                FileSizeTraitsGroup {
+                    size-min <=> root.size-min;
+                    size-max <=> root.size-max;
+                    orientation-filter <=> root.orientation-filter;
+                    gps-only <=> root.gps-only;
+                    apply-filter => { root.apply-filter(); }
+                    schedule-filter => { root.schedule-filter(); }
                 }
             }
 
@@ -624,6 +636,8 @@ export component LibraryFilterDrawer inherits Rectangle {
                     lens-index <=> root.lens-index;
                     format-options: root.format-options;
                     format-index <=> root.format-index;
+                    codec-options: root.codec-options;
+                    codec-index <=> root.codec-index;
                     apply-filter => { root.apply-filter(); }
                 }
                 FileSizeTraitsGroup {
