@@ -376,7 +376,7 @@ pub fn phash_from_rgba(rgba: &RgbaImage) -> Result<PhotoSignature, String> {
     }
     let raw = rgba.as_raw();
     let mut gray_buf = Vec::with_capacity((w as usize) * (h as usize));
-    for px in raw.chunks_exact(4) {
+    for px in raw.as_chunks::<4>().0 {
         // Rec.709 integer luma approximation: 0.2126*R + 0.7152*G + 0.0722*B
         let y =
             (54u32 * u32::from(px[0]) + 183u32 * u32::from(px[1]) + 19u32 * u32::from(px[2]) + 128)
