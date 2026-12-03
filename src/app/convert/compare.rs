@@ -52,6 +52,13 @@ pub enum CompareMessage {
         orig_label: String,
         clip_start: f64,
     },
+    VideoStartFrameReady {
+        gen_id: u64,
+        orig_buf: SharedPixelBuffer<Rgba8Pixel>,
+    },
+    VideoStartFrameFailed {
+        gen_id: u64,
+    },
     VideoClipReady {
         gen_id: u64,
         clip_path: PathBuf,
@@ -276,16 +283,20 @@ impl CompareController {
     /// Loads only the original sample video frame & duration (fast, before encoding a clip).
     pub fn load_video_sample(&mut self, entry: ImageEntry) {
         let gen_id = self.cancel();
+        let cancel_flag = self.cancel_flag.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let duration = video::probe_duration_secs(&entry).unwrap_or(10.0);
+            if cancel_flag.load(Ordering::Relaxed) {
+                return;
+            }
             let orig_bytes = std::fs::metadata(&entry.path).map(|m| m.len()).unwrap_or(0);
             let clip_start = if duration > 10.0 {
                 (duration * 0.25).min((duration - 5.0).max(0.0))
             } else {
                 0.0
             };
-            match video::extract_frame_rgba(&entry.path, clip_start) {
+            match video::extract_frame_rgba_cancellable(&entry.path, clip_start, &cancel_flag) {
                 Ok(frame) => {
                     let dims = (frame.width(), frame.height());
                     let (orig_buf, _) = rgba_to_slint_buffer(&frame);
@@ -305,10 +316,34 @@ impl CompareController {
                     });
                 }
                 Err(err) => {
-                    let _ = tx.send(CompareMessage::Error {
-                        gen_id,
-                        message: err,
-                    });
+                    if !cancel_flag.load(Ordering::Relaxed) {
+                        let _ = tx.send(CompareMessage::Error {
+                            gen_id,
+                            message: err,
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    /// Extracts a single original video frame at `timestamp_secs` so dragging the
+    /// "Clip start" slider live-scrubs the left preview pane.
+    pub fn preview_video_start_frame(&mut self, entry: ImageEntry, timestamp_secs: f64) {
+        let gen_id = self.cancel();
+        let cancel_flag = self.cancel_flag.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let ts = timestamp_secs.max(0.0);
+            match video::extract_frame_rgba_cancellable(&entry.path, ts, &cancel_flag) {
+                Ok(frame) => {
+                    let (orig_buf, _) = rgba_to_slint_buffer(&frame);
+                    let _ = tx.send(CompareMessage::VideoStartFrameReady { gen_id, orig_buf });
+                }
+                Err(_) => {
+                    if !cancel_flag.load(Ordering::Relaxed) {
+                        let _ = tx.send(CompareMessage::VideoStartFrameFailed { gen_id });
+                    }
                 }
             }
         });
@@ -382,28 +417,37 @@ impl CompareController {
 
             let clip_bytes = std::fs::metadata(&clip_path).map(|m| m.len()).unwrap_or(0);
             let offset = inspect_offset.clamp(0.0, (actual_len - 0.05).max(0.0));
-            let orig_frame = match video::extract_frame_rgba(&entry.path, clamped_start + offset) {
+            let orig_frame = match video::extract_frame_rgba_cancellable(
+                &entry.path,
+                clamped_start + offset,
+                &cancel_flag,
+            ) {
                 Ok(f) => f,
                 Err(err) => {
                     let _ = std::fs::remove_file(&clip_path);
-                    let _ = tx.send(CompareMessage::Error {
-                        gen_id,
-                        message: err,
-                    });
+                    if !cancel_flag.load(Ordering::Relaxed) {
+                        let _ = tx.send(CompareMessage::Error {
+                            gen_id,
+                            message: err,
+                        });
+                    }
                     return;
                 }
             };
-            let conv_frame = match video::extract_frame_rgba(&clip_path, offset) {
-                Ok(f) => f,
-                Err(err) => {
-                    let _ = std::fs::remove_file(&clip_path);
-                    let _ = tx.send(CompareMessage::Error {
-                        gen_id,
-                        message: err,
-                    });
-                    return;
-                }
-            };
+            let conv_frame =
+                match video::extract_frame_rgba_cancellable(&clip_path, offset, &cancel_flag) {
+                    Ok(f) => f,
+                    Err(err) => {
+                        let _ = std::fs::remove_file(&clip_path);
+                        if !cancel_flag.load(Ordering::Relaxed) {
+                            let _ = tx.send(CompareMessage::Error {
+                                gen_id,
+                                message: err,
+                            });
+                        }
+                        return;
+                    }
+                };
 
             let est_orig_clip = if total_dur > 0.1 {
                 ((orig_bytes as f64) * (actual_len / total_dur)).round() as u64
@@ -466,27 +510,39 @@ impl CompareController {
             return;
         };
         let gen_id = self.cancel();
+        let cancel_flag = self.cancel_flag.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let offset = inspect_offset.clamp(0.0, (clip.clip_len - 0.05).max(0.0));
-            let orig_frame =
-                match video::extract_frame_rgba(&clip.source_path, clip.clip_start + offset) {
-                    Ok(f) => f,
-                    Err(err) => {
+            let orig_frame = match video::extract_frame_rgba_cancellable(
+                &clip.source_path,
+                clip.clip_start + offset,
+                &cancel_flag,
+            ) {
+                Ok(f) => f,
+                Err(err) => {
+                    if !cancel_flag.load(Ordering::Relaxed) {
                         let _ = tx.send(CompareMessage::Error {
                             gen_id,
                             message: err,
                         });
-                        return;
                     }
-                };
-            let conv_frame = match video::extract_frame_rgba(&clip.clip_path, offset) {
+                    return;
+                }
+            };
+            let conv_frame = match video::extract_frame_rgba_cancellable(
+                &clip.clip_path,
+                offset,
+                &cancel_flag,
+            ) {
                 Ok(f) => f,
                 Err(err) => {
-                    let _ = tx.send(CompareMessage::Error {
-                        gen_id,
-                        message: err,
-                    });
+                    if !cancel_flag.load(Ordering::Relaxed) {
+                        let _ = tx.send(CompareMessage::Error {
+                            gen_id,
+                            message: err,
+                        });
+                    }
                     return;
                 }
             };

@@ -37,6 +37,7 @@ export component CompareViewport inherits Rectangle {
     callback next-sample();
     callback run-test();
     callback clip-changed();
+    callback clip-released();
     callback inspect-frame-changed(float);
     callback play-clip();
 
@@ -152,6 +153,8 @@ export component CompareViewport inherits Rectangle {
                 HorizontalLayout {
                     padding-left: 12px;
                     padding-right: 12px;
+                    padding-top: 5px;
+                    padding-bottom: 5px;
                     spacing: 8px;
                     alignment: stretch;
 
@@ -439,18 +442,26 @@ export component CompareViewport inherits Rectangle {
                 if root.loading: Rectangle {
                     x: (parent.width - self.width) / 2;
                     y: 44px;
-                    width: min(parent.width - 32px, load-row.preferred-width + 20px);
+                    width: min(parent.width - 32px, load-row.preferred-width);
                     height: 30px;
                     border-radius: 8px;
                     background: #15181ef0;
                     border-width: 1px;
                     border-color: Theme.control-border;
                     load-row := HorizontalLayout {
-                        padding-left: 10px;
-                        padding-right: 10px;
+                        padding-left: 12px;
+                        padding-right: 12px;
                         spacing: 8px;
                         alignment: center;
-                        Spinner { width: 14px; height: 14px; indeterminate: true; }
+                        Rectangle {
+                            width: 14px;
+                            Spinner {
+                                y: (parent.height - 14px) / 2;
+                                width: 14px;
+                                height: 14px;
+                                indeterminate: true;
+                            }
+                        }
                         Text {
                             text: root.status-note != "" ? root.status-note : "Encoding preview…";
                             color: Theme.secondary;
@@ -517,29 +528,37 @@ export component CompareViewport inherits Rectangle {
 
             // Video test-clip controls bar (shown only when inspecting a video)
             if root.is-video: Rectangle {
-                height: root.video-projection != "" ? 86px : 64px;
+                height: clip-bar-col.preferred-height;
                 background: Theme.toolbar;
 
                 Rectangle { y: 0px; width: parent.width; height: 1px; background: Theme.border; }
 
-                VerticalLayout {
-                    padding: 8px;
+                clip-bar-col := VerticalLayout {
+                    padding-top: 8px;
+                    padding-bottom: 8px;
                     padding-left: 12px;
                     padding-right: 12px;
-                    spacing: 4px;
+                    spacing: 6px;
 
                     HorizontalLayout {
                         spacing: 8px;
                         height: 28px;
 
                         Text { text: "Clip start"; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
-                        Slider {
-                            minimum: 0;
-                            maximum: max(1, root.video-duration - root.clip-len-secs);
-                            value <=> root.clip-start;
+                        Rectangle {
                             horizontal-stretch: 1;
                             min-width: 60px;
-                            changed(v) => { root.clip-changed(); }
+                            height: 28px;
+                            Slider {
+                                y: (parent.height - self.height) / 2;
+                                width: parent.width;
+                                height: 20px;
+                                minimum: 0;
+                                maximum: max(1, root.video-duration - root.clip-len-secs);
+                                value <=> root.clip-start;
+                                changed(v) => { root.clip-changed(); }
+                                released(v) => { root.clip-released(); }
+                            }
                         }
                         Text {
                             width: 36px;
@@ -570,14 +589,21 @@ export component CompareViewport inherits Rectangle {
 
                     if root.clip-ready: HorizontalLayout {
                         spacing: 8px;
-                        height: 20px;
+                        height: 24px;
                         Text { text: "Inspect frame"; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
-                        Slider {
-                            minimum: 0;
-                            maximum: max(0.5, root.clip-len-secs - 0.1);
-                            value <=> root.inspect-offset;
+                        Rectangle {
                             horizontal-stretch: 1;
-                            released(v) => { root.inspect-frame-changed(v); }
+                            min-width: 60px;
+                            height: 24px;
+                            Slider {
+                                y: (parent.height - self.height) / 2;
+                                width: parent.width;
+                                height: 20px;
+                                minimum: 0;
+                                maximum: max(0.5, root.clip-len-secs - 0.1);
+                                value <=> root.inspect-offset;
+                                released(v) => { root.inspect-frame-changed(v); }
+                            }
                         }
                         Text {
                             width: 44px;

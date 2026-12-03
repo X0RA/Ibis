@@ -6,8 +6,8 @@ use super::{
     },
     plan::{ConvertPlan, build_plan},
     runner::{
-        ConvertConflictAction, ConvertConflictGate, ConvertConflictReply, ConvertEvent,
-        ConvertSummary, run_batch,
+        ConvertConcurrency, ConvertConflictAction, ConvertConflictGate, ConvertConflictReply,
+        ConvertEvent, ConvertSummary, run_batch,
     },
 };
 use crate::app::{
@@ -69,8 +69,17 @@ pub(crate) struct ConvertRuntime {
     last_summary_dest: Option<PathBuf>,
     /// Tracks previous output mode to auto-enable `skip_if_larger` when switching to in-place.
     last_output_mode: OutputMode,
+    /// True once the active video sample's initial duration & start frame have loaded.
+    video_sample_loaded: bool,
+    /// Timestamp currently displayed on the left video original pane.
+    start_frame_at: Option<f32>,
+    /// Timestamp of an in-flight start-frame scrub request (if any).
+    in_flight_start_frame: Option<f32>,
+    /// Latest queued scrub timestamp coalesced while another start-frame extract is running.
+    pending_scrub_ts: Option<f32>,
     debounce_timer: Timer,
     config_save_timer: Timer,
+    clip_scrub_timer: Timer,
     poll_timer: Timer,
 }
 
@@ -102,8 +111,13 @@ impl Default for ConvertRuntime {
             run_rx: None,
             last_summary_dest: None,
             last_output_mode,
+            video_sample_loaded: false,
+            start_frame_at: None,
+            in_flight_start_frame: None,
+            pending_scrub_ts: None,
             debounce_timer: Timer::default(),
             config_save_timer: Timer::default(),
+            clip_scrub_timer: Timer::default(),
             poll_timer: Timer::default(),
         }
     }
@@ -173,7 +187,12 @@ pub(crate) fn wire(w: &AppWindow, ctx: &LibraryCtx) {
                 r.compare.cleanup_preview_files();
                 r.debounce_timer.stop();
                 r.config_save_timer.stop();
+                r.clip_scrub_timer.stop();
                 r.poll_timer.stop();
+                r.video_sample_loaded = false;
+                r.start_frame_at = None;
+                r.in_flight_start_frame = None;
+                r.pending_scrub_ts = None;
                 if r.store_dirty {
                     let _ = r.store.save(&presets_path());
                     r.store_dirty = false;
@@ -206,6 +225,8 @@ pub(crate) fn wire(w: &AppWindow, ctx: &LibraryCtx) {
         w.on_convert_switch_tab(move |tab| {
             let Some(w) = weak.upgrade() else { return };
             w.set_convert_media_tab(tab);
+            let parallel = state.lock().unwrap().settings.convert_parallel.clone();
+            crate::app::settings::sync_convert_active_parallel_ui(&w, &parallel);
             load_active_sample(&w, &state, &rt, true);
         });
     }
@@ -260,20 +281,89 @@ pub(crate) fn wire(w: &AppWindow, ctx: &LibraryCtx) {
         });
     }
 
-    // Video clip start / length changed -> mark stale & preview frame at start
+    // Video clip start / length changed -> mark stale & live-scrub original frame on the left
     {
         let weak = w.as_weak();
+        let state = ctx.state.clone();
         let rt = rt.clone();
         w.on_convert_clip_changed(move || {
             let Some(w) = weak.upgrade() else { return };
+            let clip_start = clamped_clip_start(&w);
+            let mut should_start_timer = false;
             {
                 let mut r = rt.borrow_mut();
-                r.compare.cancel();
+                // Wait for the sample's initial frame + duration load to finish before scrubbing.
+                if !r.video_sample_loaded {
+                    return;
+                }
                 r.compare.clear_video_clip();
+                if r.in_flight_start_frame.is_some() {
+                    // Keep the in-flight scrub running and coalesce intermediate pointer moves
+                    // into `pending_scrub_ts` so continuous dragging updates smoothly.
+                    r.pending_scrub_ts = Some(clip_start);
+                } else {
+                    r.compare.cancel();
+                    w.set_convert_compare_loading(false);
+                    if r.start_frame_at
+                        .is_none_or(|shown| (shown - clip_start).abs() > 0.005)
+                    {
+                        r.pending_scrub_ts = Some(clip_start);
+                        should_start_timer = !r.clip_scrub_timer.running();
+                    } else {
+                        r.clip_scrub_timer.stop();
+                        r.pending_scrub_ts = None;
+                    }
+                }
             }
-            w.set_convert_compare_loading(false);
             w.set_convert_compare_stale(true);
             w.set_convert_clip_ready(false);
+
+            if should_start_timer {
+                let weak_cb = w.as_weak();
+                let state_cb = state.clone();
+                let rt_cb = rt.clone();
+                rt.borrow().clip_scrub_timer.start(
+                    TimerMode::SingleShot,
+                    Duration::from_millis(60),
+                    move || {
+                        if let Some(w) = weak_cb.upgrade() {
+                            let target_ts = rt_cb
+                                .borrow_mut()
+                                .pending_scrub_ts
+                                .take()
+                                .unwrap_or_else(|| clamped_clip_start(&w));
+                            preview_active_video_start_frame_at(&w, &state_cb, &rt_cb, target_ts);
+                        }
+                    },
+                );
+            }
+        });
+    }
+    {
+        let weak = w.as_weak();
+        let state = ctx.state.clone();
+        let rt = rt.clone();
+        w.on_convert_clip_released(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let clip_start = clamped_clip_start(&w);
+            let should_extract = {
+                let mut r = rt.borrow_mut();
+                if !r.video_sample_loaded {
+                    return;
+                }
+                r.clip_scrub_timer.stop();
+                r.pending_scrub_ts = None;
+                let already_shown = r
+                    .start_frame_at
+                    .is_some_and(|shown| (shown - clip_start).abs() <= 0.005);
+                let already_in_flight = r
+                    .in_flight_start_frame
+                    .is_some_and(|req| (req - clip_start).abs() <= 0.005);
+                !already_shown && !already_in_flight
+            };
+            if should_extract {
+                preview_active_video_start_frame_at(&w, &state, &rt, clip_start);
+            }
         });
     }
 
@@ -284,6 +374,9 @@ pub(crate) fn wire(w: &AppWindow, ctx: &LibraryCtx) {
         w.on_convert_inspect_frame_changed(move |offset| {
             let Some(w) = weak.upgrade() else { return };
             let mut r = rt.borrow_mut();
+            r.clip_scrub_timer.stop();
+            r.in_flight_start_frame = None;
+            r.pending_scrub_ts = None;
             if r.compare.last_video_clip.is_some() {
                 w.set_convert_compare_loading(true);
                 r.compare.scrub_video_frame(f64::from(offset));
@@ -397,10 +490,10 @@ pub(crate) fn wire(w: &AppWindow, ctx: &LibraryCtx) {
                 w.set_convert_preset_deletable(!preset.builtin);
                 match preset.kind {
                     PresetKind::Photo => apply_photo_config_to_ui(&w, &preset.photo),
-                    PresetKind::Video => apply_video_config_to_ui(&w, &preset.video, &rt),
+                    PresetKind::Video => apply_video_config_to_ui(&w, &preset.video, &state, &rt),
                     PresetKind::Both => {
                         apply_photo_config_to_ui(&w, &preset.photo);
-                        apply_video_config_to_ui(&w, &preset.video, &rt);
+                        apply_video_config_to_ui(&w, &preset.video, &state, &rt);
                     }
                 }
                 on_config_changed(&w, &state, &rt);
@@ -632,7 +725,12 @@ pub(crate) fn wire(w: &AppWindow, ctx: &LibraryCtx) {
                 r.compare.cleanup_preview_files();
                 r.debounce_timer.stop();
                 r.config_save_timer.stop();
+                r.clip_scrub_timer.stop();
                 r.poll_timer.stop();
+                r.video_sample_loaded = false;
+                r.start_frame_at = None;
+                r.in_flight_start_frame = None;
+                r.pending_scrub_ts = None;
                 if r.store_dirty {
                     let _ = r.store.save(&presets_path());
                     r.store_dirty = false;
@@ -707,7 +805,7 @@ fn open_convert_with_paths(
     };
 
     apply_photo_config_to_ui(w, &last_photo);
-    apply_video_config_to_ui(w, &last_video, rt);
+    apply_video_config_to_ui(w, &last_video, state, rt);
     apply_output_config_to_ui(w, &last_output);
 
     w.set_convert_include_photos(!photo_samples.is_empty());
@@ -715,159 +813,245 @@ fn open_convert_with_paths(
     w.set_convert_photo_count(photo_samples.len() as i32);
     w.set_convert_video_count(video_samples.len() as i32);
     w.set_convert_media_tab(if !photo_samples.is_empty() { 0 } else { 1 });
+    let parallel = state.lock().unwrap().settings.convert_parallel.clone();
+    crate::app::settings::sync_convert_active_parallel_ui(w, &parallel);
     w.set_convert_phase(1);
     w.set_convert_delete_confirm_open(false);
     w.set_convert_preset_status("".into());
     w.set_convert_plan_warning("".into());
 
     rebuild_plan_ui(w, state, rt, false);
-    start_compare_poller(w, rt);
+    start_compare_poller(w, state, rt);
     load_active_sample(w, state, rt, true);
 
     w.set_active_page(PAGE_CONVERT);
     w.invoke_focus_convert();
 }
 
-fn start_compare_poller(w: &AppWindow, rt: &Rc<RefCell<ConvertRuntime>>) {
+fn start_compare_poller(
+    w: &AppWindow,
+    state: &Arc<Mutex<State>>,
+    rt: &Rc<RefCell<ConvertRuntime>>,
+) {
     let weak = w.as_weak();
+    let state_poll = state.clone();
     let rt_poll = rt.clone();
     rt.borrow()
         .poll_timer
         .start(TimerMode::Repeated, Duration::from_millis(33), move || {
             let Some(w) = weak.upgrade() else { return };
-            let mut r = rt_poll.borrow_mut();
-            let current_gen = r.compare.generation.load(Ordering::Relaxed);
-            let mut msgs = Vec::new();
-            while let Ok(msg) = r.compare.rx.try_recv() {
-                msgs.push(msg);
-            }
-            for msg in msgs {
-                match msg {
-                    CompareMessage::PhotoOriginalReady {
-                        gen_id,
-                        orig_buf,
-                        orig_label,
-                        ..
-                    } => {
-                        if gen_id != current_gen {
-                            continue;
+            let mut next_scrub_ts: Option<f32> = None;
+            {
+                let mut r = rt_poll.borrow_mut();
+                let current_gen = r.compare.generation.load(Ordering::Relaxed);
+                let mut msgs = Vec::new();
+                while let Ok(msg) = r.compare.rx.try_recv() {
+                    msgs.push(msg);
+                }
+                for msg in msgs {
+                    match msg {
+                        CompareMessage::PhotoOriginalReady {
+                            gen_id,
+                            orig_buf,
+                            orig_label,
+                            ..
+                        } => {
+                            if gen_id != current_gen {
+                                continue;
+                            }
+                            r.start_frame_at = None;
+                            w.set_convert_orig_width(orig_buf.width() as f32);
+                            w.set_convert_orig_height(orig_buf.height() as f32);
+                            w.set_convert_orig_image(Image::from_rgba8(orig_buf));
+                            w.set_convert_orig_label(orig_label.into());
                         }
-                        w.set_convert_orig_width(orig_buf.width() as f32);
-                        w.set_convert_orig_height(orig_buf.height() as f32);
-                        w.set_convert_orig_image(Image::from_rgba8(orig_buf));
-                        w.set_convert_orig_label(orig_label.into());
-                    }
-                    CompareMessage::PhotoConvertedReady {
-                        gen_id,
-                        conv_buf,
-                        conv_label,
-                        status_note,
-                    } => {
-                        if gen_id != current_gen {
-                            continue;
+                        CompareMessage::PhotoConvertedReady {
+                            gen_id,
+                            conv_buf,
+                            conv_label,
+                            status_note,
+                        } => {
+                            if gen_id != current_gen {
+                                continue;
+                            }
+                            w.set_convert_conv_width(conv_buf.width() as f32);
+                            w.set_convert_conv_height(conv_buf.height() as f32);
+                            w.set_convert_conv_image(Image::from_rgba8(conv_buf));
+                            w.set_convert_conv_label(conv_label.into());
+                            w.set_convert_compare_note(status_note.into());
+                            w.set_convert_compare_loading(false);
+                            w.set_convert_compare_stale(false);
+                            w.set_convert_compare_error("".into());
                         }
-                        w.set_convert_conv_width(conv_buf.width() as f32);
-                        w.set_convert_conv_height(conv_buf.height() as f32);
-                        w.set_convert_conv_image(Image::from_rgba8(conv_buf));
-                        w.set_convert_conv_label(conv_label.into());
-                        w.set_convert_compare_note(status_note.into());
-                        w.set_convert_compare_loading(false);
-                        w.set_convert_compare_stale(false);
-                        w.set_convert_compare_error("".into());
-                    }
-                    CompareMessage::VideoOriginalReady {
-                        gen_id,
-                        duration,
-                        orig_buf,
-                        orig_label,
-                        clip_start,
-                        ..
-                    } => {
-                        if gen_id != current_gen {
-                            continue;
+                        CompareMessage::VideoOriginalReady {
+                            gen_id,
+                            duration,
+                            orig_buf,
+                            orig_label,
+                            clip_start,
+                            ..
+                        } => {
+                            if gen_id != current_gen {
+                                continue;
+                            }
+                            w.set_convert_video_duration(duration as f32);
+                            w.set_convert_clip_start(clip_start as f32);
+                            w.set_convert_inspect_offset(0.0);
+                            r.video_sample_loaded = true;
+                            r.start_frame_at = Some(clip_start as f32);
+                            r.in_flight_start_frame = None;
+                            r.pending_scrub_ts = None;
+                            w.set_convert_orig_width(orig_buf.width() as f32);
+                            w.set_convert_orig_height(orig_buf.height() as f32);
+                            w.set_convert_orig_image(Image::from_rgba8(orig_buf));
+                            w.set_convert_orig_label(orig_label.into());
+                            w.set_convert_conv_image(Default::default());
+                            w.set_convert_conv_label(
+                                "Click \"Test Clip\" to encode a short preview".into(),
+                            );
+                            w.set_convert_video_projection("".into());
+                            w.set_convert_compare_loading(false);
+                            w.set_convert_compare_stale(true);
+                            w.set_convert_clip_ready(false);
                         }
-                        w.set_convert_video_duration(duration as f32);
-                        w.set_convert_clip_start(clip_start as f32);
-                        w.set_convert_inspect_offset(0.0);
-                        w.set_convert_orig_width(orig_buf.width() as f32);
-                        w.set_convert_orig_height(orig_buf.height() as f32);
-                        w.set_convert_orig_image(Image::from_rgba8(orig_buf));
-                        w.set_convert_orig_label(orig_label.into());
-                        w.set_convert_conv_image(Default::default());
-                        w.set_convert_conv_label(
-                            "Click \"Test Clip\" to encode a short preview".into(),
-                        );
-                        w.set_convert_video_projection("".into());
-                        w.set_convert_compare_loading(false);
-                        w.set_convert_compare_stale(true);
-                        w.set_convert_clip_ready(false);
-                    }
-                    CompareMessage::VideoClipReady {
-                        gen_id,
-                        clip_path,
-                        clip_start,
-                        clip_len,
-                        orig_buf,
-                        conv_buf,
-                        conv_label,
-                        projection_label,
-                        status_note,
-                    } => {
-                        if gen_id != current_gen {
-                            let _ = std::fs::remove_file(&clip_path);
-                            continue;
+                        CompareMessage::VideoStartFrameReady { gen_id, orig_buf } => {
+                            if gen_id != current_gen {
+                                continue;
+                            }
+                            let completed_ts = r.in_flight_start_frame.take();
+                            if let Some(ts) = completed_ts {
+                                r.start_frame_at = Some(ts);
+                            }
+                            w.set_convert_orig_width(orig_buf.width() as f32);
+                            w.set_convert_orig_height(orig_buf.height() as f32);
+                            w.set_convert_orig_image(Image::from_rgba8(orig_buf));
+                            if let Some(pending) = r.pending_scrub_ts.take()
+                                && completed_ts.is_none_or(|ts| (ts - pending).abs() > 0.005)
+                            {
+                                next_scrub_ts = Some(pending);
+                            }
                         }
-                        let source_path = r
-                            .video_samples
-                            .get(r.video_sample_idx)
-                            .cloned()
-                            .unwrap_or_default();
-                        r.compare.last_video_clip = Some(VideoClipState {
-                            source_path,
+                        CompareMessage::VideoStartFrameFailed { gen_id } => {
+                            if gen_id != current_gen {
+                                continue;
+                            }
+                            let failed_ts = r.in_flight_start_frame.take();
+                            if let Some(pending) = r.pending_scrub_ts.take()
+                                && failed_ts.is_none_or(|ts| (ts - pending).abs() > 0.005)
+                            {
+                                next_scrub_ts = Some(pending);
+                            }
+                        }
+                        CompareMessage::VideoClipReady {
+                            gen_id,
                             clip_path,
                             clip_start,
                             clip_len,
-                        });
-                        w.set_convert_orig_width(orig_buf.width() as f32);
-                        w.set_convert_orig_height(orig_buf.height() as f32);
-                        w.set_convert_orig_image(Image::from_rgba8(orig_buf));
-                        w.set_convert_conv_width(conv_buf.width() as f32);
-                        w.set_convert_conv_height(conv_buf.height() as f32);
-                        w.set_convert_conv_image(Image::from_rgba8(conv_buf));
-                        w.set_convert_conv_label(conv_label.into());
-                        w.set_convert_video_projection(projection_label.into());
-                        w.set_convert_compare_note(status_note.into());
-                        w.set_convert_compare_loading(false);
-                        w.set_convert_compare_stale(false);
-                        w.set_convert_clip_ready(true);
-                        w.set_convert_compare_error("".into());
-                    }
-                    CompareMessage::VideoFramePairReady {
-                        gen_id,
-                        orig_buf,
-                        conv_buf,
-                    } => {
-                        if gen_id != current_gen {
-                            continue;
+                            orig_buf,
+                            conv_buf,
+                            conv_label,
+                            projection_label,
+                            status_note,
+                        } => {
+                            if gen_id != current_gen {
+                                let _ = std::fs::remove_file(&clip_path);
+                                continue;
+                            }
+                            let source_path = r
+                                .video_samples
+                                .get(r.video_sample_idx)
+                                .cloned()
+                                .unwrap_or_default();
+                            r.compare.last_video_clip = Some(VideoClipState {
+                                source_path,
+                                clip_path,
+                                clip_start,
+                                clip_len,
+                            });
+                            r.video_sample_loaded = true;
+                            r.start_frame_at = (w.get_convert_inspect_offset() <= 0.005)
+                                .then_some(clip_start as f32);
+                            r.in_flight_start_frame = None;
+                            r.pending_scrub_ts = None;
+                            w.set_convert_orig_width(orig_buf.width() as f32);
+                            w.set_convert_orig_height(orig_buf.height() as f32);
+                            w.set_convert_orig_image(Image::from_rgba8(orig_buf));
+                            w.set_convert_conv_width(conv_buf.width() as f32);
+                            w.set_convert_conv_height(conv_buf.height() as f32);
+                            w.set_convert_conv_image(Image::from_rgba8(conv_buf));
+                            w.set_convert_conv_label(conv_label.into());
+                            w.set_convert_video_projection(projection_label.into());
+                            w.set_convert_compare_note(status_note.into());
+                            w.set_convert_compare_loading(false);
+                            w.set_convert_compare_stale(false);
+                            w.set_convert_clip_ready(true);
+                            w.set_convert_compare_error("".into());
                         }
-                        w.set_convert_orig_width(orig_buf.width() as f32);
-                        w.set_convert_orig_height(orig_buf.height() as f32);
-                        w.set_convert_orig_image(Image::from_rgba8(orig_buf));
-                        w.set_convert_conv_width(conv_buf.width() as f32);
-                        w.set_convert_conv_height(conv_buf.height() as f32);
-                        w.set_convert_conv_image(Image::from_rgba8(conv_buf));
-                        w.set_convert_compare_loading(false);
-                    }
-                    CompareMessage::Error { gen_id, message } => {
-                        if gen_id != current_gen {
-                            continue;
+                        CompareMessage::VideoFramePairReady {
+                            gen_id,
+                            orig_buf,
+                            conv_buf,
+                        } => {
+                            if gen_id != current_gen {
+                                continue;
+                            }
+                            r.start_frame_at = None;
+                            w.set_convert_orig_width(orig_buf.width() as f32);
+                            w.set_convert_orig_height(orig_buf.height() as f32);
+                            w.set_convert_orig_image(Image::from_rgba8(orig_buf));
+                            w.set_convert_conv_width(conv_buf.width() as f32);
+                            w.set_convert_conv_height(conv_buf.height() as f32);
+                            w.set_convert_conv_image(Image::from_rgba8(conv_buf));
+                            w.set_convert_compare_loading(false);
                         }
-                        w.set_convert_compare_loading(false);
-                        w.set_convert_compare_error(message.into());
+                        CompareMessage::Error { gen_id, message } => {
+                            if gen_id != current_gen {
+                                continue;
+                            }
+                            w.set_convert_compare_loading(false);
+                            w.set_convert_compare_error(message.into());
+                        }
                     }
                 }
             }
+            if let Some(ts) = next_scrub_ts {
+                preview_active_video_start_frame_at(&w, &state_poll, &rt_poll, ts);
+            }
         });
+}
+
+fn clamped_clip_start(w: &AppWindow) -> f32 {
+    let raw = w.get_convert_clip_start().max(0.0);
+    let dur = w.get_convert_video_duration();
+    if dur > 0.0 {
+        raw.min((dur - 0.05).max(0.0))
+    } else {
+        raw
+    }
+}
+
+fn preview_active_video_start_frame_at(
+    w: &AppWindow,
+    state: &Arc<Mutex<State>>,
+    rt: &Rc<RefCell<ConvertRuntime>>,
+    start: f32,
+) {
+    if w.get_convert_media_tab() != 1 {
+        return;
+    }
+    let path = {
+        let r = rt.borrow();
+        r.video_samples.get(r.video_sample_idx).cloned()
+    };
+    let Some(path) = path else { return };
+    let entry = {
+        let s = state.lock().unwrap();
+        s.all.iter().find(|e| e.path == path).cloned()
+    };
+    let Some(entry) = entry else { return };
+    let mut r = rt.borrow_mut();
+    r.in_flight_start_frame = Some(start);
+    r.compare.preview_video_start_frame(entry, f64::from(start));
 }
 
 fn load_active_sample(
@@ -876,6 +1060,14 @@ fn load_active_sample(
     rt: &Rc<RefCell<ConvertRuntime>>,
     reset_zoom: bool,
 ) {
+    {
+        let mut r = rt.borrow_mut();
+        r.clip_scrub_timer.stop();
+        r.video_sample_loaded = false;
+        r.start_frame_at = None;
+        r.in_flight_start_frame = None;
+        r.pending_scrub_ts = None;
+    }
     let is_video_tab = w.get_convert_media_tab() == 1;
     let (sample_path, idx, total) = {
         let r = rt.borrow();
@@ -919,6 +1111,12 @@ fn load_active_sample(
 }
 
 fn trigger_compare_now(w: &AppWindow, state: &Arc<Mutex<State>>, rt: &Rc<RefCell<ConvertRuntime>>) {
+    {
+        let mut r = rt.borrow_mut();
+        r.clip_scrub_timer.stop();
+        r.in_flight_start_frame = None;
+        r.pending_scrub_ts = None;
+    }
     let is_video_tab = w.get_convert_media_tab() == 1;
     let path = {
         let r = rt.borrow();
@@ -996,13 +1194,17 @@ fn on_config_changed(w: &AppWindow, state: &Arc<Mutex<State>>, rt: &Rc<RefCell<C
     if reset_encoder {
         w.set_convert_video_encoder_index(0);
     }
-    sync_video_encoders_for_codec(w, vcodec, rt);
+    sync_video_encoders_for_codec(w, vcodec, state, rt);
 
     // Update mapped CRF label for video slider.
     let vcfg = read_video_config(w, rt);
     w.set_convert_video_quality_label(
         format!("{} (CRF {})", vcfg.quality, vcfg.mapped_crf()).into(),
     );
+
+    // Sync active-format parallel toggle & inline warning.
+    let parallel = state.lock().unwrap().settings.convert_parallel.clone();
+    crate::app::settings::sync_convert_active_parallel_ui(w, &parallel);
 
     // Update in-memory last-used settings and debounce disk persistence + plan filesystem stats
     // so continuous slider drags never block the UI thread with synchronous disk I/O.
@@ -1055,6 +1257,9 @@ fn on_config_changed(w: &AppWindow, state: &Arc<Mutex<State>>, rt: &Rc<RefCell<C
         {
             let mut r = rt.borrow_mut();
             r.debounce_timer.stop();
+            r.clip_scrub_timer.stop();
+            r.in_flight_start_frame = None;
+            r.pending_scrub_ts = None;
             // Cancel any in-flight slow photo or video test encode so an obsolete result
             // cannot arrive later and clear the stale badge.
             r.compare.cancel();
@@ -1188,6 +1393,9 @@ fn launch_batch(
         r.compare.cancel();
         r.debounce_timer.stop();
         r.config_save_timer.stop();
+        r.clip_scrub_timer.stop();
+        r.in_flight_start_frame = None;
+        r.pending_scrub_ts = None;
         if r.store_dirty {
             let _ = r.store.save(&presets_path());
             r.store_dirty = false;
@@ -1195,6 +1403,16 @@ fn launch_batch(
         r.cancel = Arc::new(AtomicBool::new(false));
         r.conflict_gate = ConvertConflictGate::new();
         (r.plan.clone(), r.cancel.clone(), r.conflict_gate.clone())
+    };
+    let concurrency = {
+        let s = state.lock().unwrap();
+        ConvertConcurrency {
+            photo_workers: s
+                .settings
+                .convert_parallel
+                .effective_photo_workers(pcfg.format),
+            video_workers: s.settings.convert_parallel.effective_video_workers(),
+        }
     };
 
     w.set_convert_phase(2);
@@ -1215,6 +1433,7 @@ fn launch_batch(
             &pcfg,
             &vcfg,
             &ocfg,
+            concurrency,
             &open_folder,
             &gate,
             cancel,
@@ -1261,8 +1480,7 @@ fn poll_batch(
                             w.set_convert_run_completed(completed as i32);
                             w.set_convert_run_total(total as i32);
                             let overall = if total > 0 {
-                                ((completed as f32) + file_fraction.clamp(0.0, 1.0))
-                                    / (total as f32)
+                                ((completed as f32) + file_fraction.max(0.0)) / (total as f32)
                             } else {
                                 0.0
                             };
@@ -1577,6 +1795,7 @@ fn sync_recent_destinations(w: &AppWindow, recent: &[PathBuf]) {
 fn sync_video_encoders_for_codec(
     w: &AppWindow,
     codec: VideoCodec,
+    state: &Arc<Mutex<State>>,
     rt: &Rc<RefCell<ConvertRuntime>>,
 ) {
     let Some(caps) = video::capabilities_cached() else {
@@ -1602,11 +1821,14 @@ fn sync_video_encoders_for_codec(
                 let _ = video::capabilities();
                 let _ = tx.send(());
             });
+            let state_bg = state.clone();
             let rt_bg = rt.clone();
             crate::app::poll_channel_25ms(w.as_weak(), rx, move |w, ()| {
                 rt_bg.borrow_mut().video_caps_probing = false;
                 let active_codec = VideoCodec::from_index(w.get_convert_video_codec());
-                sync_video_encoders_for_codec(&w, active_codec, &rt_bg);
+                sync_video_encoders_for_codec(&w, active_codec, &state_bg, &rt_bg);
+                let parallel = state_bg.lock().unwrap().settings.convert_parallel.clone();
+                crate::app::settings::sync_convert_active_parallel_ui(&w, &parallel);
             });
         }
         return;
@@ -1615,11 +1837,15 @@ fn sync_video_encoders_for_codec(
     let list = caps.encoders_for(codec);
     let hw = caps.hardware_encoder(codec);
     w.set_convert_video_hw_available(hw.is_some());
-    w.set_convert_video_hw_label(
-        hw.map(|e| e.label.as_str())
-            .unwrap_or("No hardware encoder detected")
-            .into(),
-    );
+    let short_hw_label = hw.map_or("Unavailable", |e| match e.name.as_str() {
+        n if n.ends_with("_videotoolbox") => "VideoToolbox",
+        n if n.ends_with("_nvenc") => "NVIDIA NVENC",
+        n if n.ends_with("_qsv") => "Intel QSV",
+        n if n.ends_with("_amf") => "AMD AMF",
+        n if n.ends_with("_vaapi") => "VA-API",
+        _ => e.label.as_str(),
+    });
+    w.set_convert_video_hw_label(short_hw_label.into());
 
     let mut labels = vec![SharedString::from("Auto")];
     let mut names = vec![String::new()];
@@ -1664,7 +1890,12 @@ fn apply_photo_config_to_ui(w: &AppWindow, cfg: &PhotoConfig) {
     w.set_convert_bake_rotation(cfg.bake_rotation);
 }
 
-fn apply_video_config_to_ui(w: &AppWindow, cfg: &VideoConfig, rt: &Rc<RefCell<ConvertRuntime>>) {
+fn apply_video_config_to_ui(
+    w: &AppWindow,
+    cfg: &VideoConfig,
+    state: &Arc<Mutex<State>>,
+    rt: &Rc<RefCell<ConvertRuntime>>,
+) {
     w.set_convert_video_codec(cfg.codec.index());
     w.set_convert_video_container(cfg.container.index());
     w.set_convert_video_quality(i32::from(cfg.quality));
@@ -1682,7 +1913,7 @@ fn apply_video_config_to_ui(w: &AppWindow, cfg: &VideoConfig, rt: &Rc<RefCell<Co
         r.pending_encoder_name = (!cfg.encoder.is_empty()).then(|| cfg.encoder.clone());
     }
     w.set_convert_video_encoder_index(0);
-    sync_video_encoders_for_codec(w, cfg.codec, rt);
+    sync_video_encoders_for_codec(w, cfg.codec, state, rt);
     w.set_convert_video_quality_label(format!("{} (CRF {})", cfg.quality, cfg.mapped_crf()).into());
 }
 

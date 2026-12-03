@@ -13,6 +13,7 @@ pub struct Filter {
     pub show_videos: bool,
     pub show_raw: bool,
     pub search: String,
+    pub exclude: String,
     pub rating: i32,
     /// 0 = at least (>=), 1 = exact (=), 2 = unrated
     pub rating_mode: i32,
@@ -156,10 +157,17 @@ impl Filter {
         }
 
         let query = self.search.trim();
-        if !query.is_empty() {
+        let has_exclude = iter_exclude_terms(&self.exclude).next().is_some();
+        if !query.is_empty() || has_exclude {
             let name = e
                 .path
                 .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase();
+            let ext = e
+                .path
+                .extension()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_lowercase();
@@ -167,14 +175,37 @@ impl Filter {
             let lens = lens_label(e).to_lowercase();
             let fmt = e.format.to_lowercase();
             let codec = codec_label(e).to_lowercase();
+
             for token in query.split_whitespace() {
-                let tok = token.to_lowercase();
-                if !name.contains(&tok)
-                    && !cam.contains(&tok)
-                    && !lens.contains(&tok)
-                    && !fmt.contains(&tok)
-                    && !codec.contains(&tok)
+                if let Some(neg) = token.strip_prefix('-')
+                    && !neg.is_empty()
+                    && !neg.starts_with('-')
                 {
+                    if neg == "." {
+                        continue;
+                    }
+                    let neg_lower = neg.to_lowercase();
+                    if entry_matches_exclude_term(
+                        &neg_lower, &name, &ext, &cam, &lens, &fmt, &codec,
+                    ) {
+                        return false;
+                    }
+                    continue;
+                }
+                let tok = token.to_lowercase();
+                if !(name.contains(&tok)
+                    || cam.contains(&tok)
+                    || lens.contains(&tok)
+                    || fmt.contains(&tok)
+                    || codec.contains(&tok))
+                {
+                    return false;
+                }
+            }
+
+            for term in iter_exclude_terms(&self.exclude) {
+                let normalized = term.to_lowercase();
+                if entry_matches_exclude_term(&normalized, &name, &ext, &cam, &lens, &fmt, &codec) {
                     return false;
                 }
             }
@@ -239,6 +270,9 @@ impl Filter {
             count += 1;
         }
         if self.gps_only {
+            count += 1;
+        }
+        if !parse_exclude_terms(&self.exclude).is_empty() {
             count += 1;
         }
         count
@@ -340,8 +374,56 @@ impl Filter {
         if self.gps_only {
             out.push(("gps".into(), "Has GPS".into()));
         }
+        for term in parse_exclude_terms(&self.exclude) {
+            out.push((format!("exclude:{term}"), format!("Not {term}")));
+        }
         out
     }
+}
+
+fn iter_exclude_terms(raw: &str) -> impl Iterator<Item = &str> {
+    raw.split(|c: char| c.is_whitespace() || c == ',')
+        .map(|part| part.trim().trim_start_matches('-'))
+        .filter(|t| !t.is_empty() && *t != ".")
+}
+
+pub fn parse_exclude_terms(raw: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    for t in iter_exclude_terms(raw) {
+        if !terms.iter().any(|x: &String| x.eq_ignore_ascii_case(t)) {
+            terms.push(t.to_string());
+        }
+    }
+    terms
+}
+
+pub fn remove_exclude_term(raw: &str, target: &str) -> String {
+    parse_exclude_terms(raw)
+        .into_iter()
+        .filter(|t| !t.eq_ignore_ascii_case(target))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn entry_matches_exclude_term(
+    term: &str,
+    name: &str,
+    ext: &str,
+    cam: &str,
+    lens: &str,
+    fmt: &str,
+    codec: &str,
+) -> bool {
+    if let Some(wanted_ext) = term.strip_prefix('.')
+        && !wanted_ext.is_empty()
+    {
+        return ext == wanted_ext || fmt == wanted_ext;
+    }
+    name.contains(term)
+        || cam.contains(term)
+        || lens.contains(term)
+        || fmt.contains(term)
+        || codec.contains(term)
 }
 
 fn dim_op_symbol(op: i32) -> &'static str {
@@ -593,6 +675,7 @@ fn read_filter_from_ui(w: &AppWindow) -> Result<super::catalog::Filter, String> 
         show_videos: w.get_filter_videos(),
         show_raw: w.get_filter_raw(),
         search: w.get_search_filter().to_string(),
+        exclude: w.get_exclude_filter().to_string(),
         rating: w.get_rating_filter(),
         rating_mode: w.get_rating_mode(),
         rejected_mode: w.get_rejected_filter(),
@@ -750,7 +833,12 @@ pub(super) fn wire_filters(
                 }
                 "orientation" => w.set_orientation_filter(0),
                 "gps" => w.set_gps_only(false),
-                _ => {}
+                other => {
+                    if let Some(term) = other.strip_prefix("exclude:") {
+                        let next = remove_exclude_term(w.get_exclude_filter().as_str(), term);
+                        w.set_exclude_filter(next.into());
+                    }
+                }
             }
             apply_filter_now(&w, &s);
         });
@@ -766,6 +854,7 @@ pub(super) fn wire_filters(
             w.set_filter_videos(false);
             w.set_filter_raw(false);
             w.set_search_filter("".into());
+            w.set_exclude_filter("".into());
             w.set_rating_filter(0);
             w.set_rating_mode(0);
             w.set_rejected_filter(0);
@@ -917,5 +1006,104 @@ mod filter_ui_tests {
             Some((chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(), today))
         );
         assert_eq!(date_preset_bounds(0, today), None);
+    }
+
+    #[test]
+    fn exclude_terms_and_search_negation_filter_words_and_extensions() {
+        use super::{Filter, parse_exclude_terms, remove_exclude_term};
+        use crate::app::library::records::Edit;
+        use crate::media::ImageEntry;
+        use std::path::PathBuf;
+
+        let make = |name: &str, format: &str, camera: &str| ImageEntry {
+            path: PathBuf::from(format!("/photos/{name}")),
+            format: format.into(),
+            orientation: 1,
+            video: false,
+            date: None,
+            metadata: serde_json::json!({ "Model": camera }),
+            source: "EXIF",
+        };
+
+        let png_file = make("screenshot_01.png", "PNG", "");
+        let png_named_jpg = make("png_export.jpg", "JPEG", "Sony A7IV");
+        let holiday_jpg = make("holiday-01.jpg", "JPEG", "Sony A7IV");
+        let clip_mov = make("holiday_clip.mov", "MOV", "iPhone");
+        let edit = Edit::default();
+
+        // Dot-prefixed extension exclusion only matches `.png` extension/format, not `png_export.jpg`.
+        let ext_filter = Filter {
+            exclude: ".png, .mov".into(),
+            ..Filter::default()
+        };
+        assert!(!ext_filter.matches(&png_file, &edit));
+        assert!(ext_filter.matches(&png_named_jpg, &edit));
+        assert!(ext_filter.matches(&holiday_jpg, &edit));
+        assert!(!ext_filter.matches(&clip_mov, &edit));
+        assert_eq!(ext_filter.drawer_filter_count(), 1);
+        assert_eq!(
+            ext_filter.chips(0),
+            vec![
+                ("exclude:.png".into(), "Not .png".into()),
+                ("exclude:.mov".into(), "Not .mov".into()),
+            ]
+        );
+        assert_eq!(remove_exclude_term(".png, .mov", ".png"), ".mov");
+        assert_eq!(
+            parse_exclude_terms("  screenshot, .png  .PNG "),
+            vec!["screenshot", ".png"]
+        );
+
+        // Inline `-word` and `-.ext` negation inside Search works alongside include terms and hyphenated names.
+        let search_filter = Filter {
+            search: "holiday -.mov".into(),
+            ..Filter::default()
+        };
+        assert!(search_filter.matches(&holiday_jpg, &edit));
+        assert!(!search_filter.matches(&clip_mov, &edit));
+        assert!(!search_filter.matches(&png_file, &edit));
+
+        let hyphen_search = Filter {
+            search: "holiday-01".into(),
+            ..Filter::default()
+        };
+        assert!(hyphen_search.matches(&holiday_jpg, &edit));
+
+        // Incomplete `-.` while typing must not match or hide every file.
+        let dot_neg_search = Filter {
+            search: "-.".into(),
+            ..Filter::default()
+        };
+        assert!(dot_neg_search.matches(&holiday_jpg, &edit));
+        assert!(dot_neg_search.matches(&png_file, &edit));
+        let dot_neg_exclude = Filter {
+            exclude: "-.".into(),
+            ..Filter::default()
+        };
+        assert!(dot_neg_exclude.matches(&holiday_jpg, &edit));
+        assert_eq!(dot_neg_exclude.drawer_filter_count(), 0);
+
+        // Positive dot-prefixed substring search still matches filenames containing `.draft`.
+        let draft_jpg = make("portrait.draft.jpg", "JPEG", "Sony A7IV");
+        let dot_positive = Filter {
+            search: ".draft".into(),
+            ..Filter::default()
+        };
+        assert!(dot_positive.matches(&draft_jpg, &edit));
+        assert!(!dot_positive.matches(&holiday_jpg, &edit));
+
+        // Leading dashes in Exclude deduplicate with bare terms into one clean chip.
+        assert_eq!(
+            parse_exclude_terms("png, -png, --.MOV, .mov"),
+            vec!["png", ".MOV"]
+        );
+        let dedup_filter = Filter {
+            exclude: "png, -png".into(),
+            ..Filter::default()
+        };
+        assert_eq!(
+            dedup_filter.chips(0),
+            vec![("exclude:png".into(), "Not png".into())]
+        );
     }
 }

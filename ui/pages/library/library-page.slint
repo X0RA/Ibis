@@ -44,6 +44,7 @@ export component LibraryPage inherits Rectangle {
     in-out property <bool> filter-videos;
     in-out property <bool> filter-raw;
     in-out property <string> search-filter;
+    in-out property <string> exclude-filter;
     in-out property <int> rating-filter;
     in-out property <int> rating-mode;
     in-out property <int> rejected-filter;
@@ -514,6 +515,7 @@ export component LibraryPage inherits Rectangle {
                 size-max <=> root.size-max;
                 orientation-filter <=> root.orientation-filter;
                 gps-only <=> root.gps-only;
+                exclude-filter <=> root.exclude-filter;
                 filter-error: root.filter-error;
                 apply-filter => { root.apply-filter(); }
                 schedule-filter => { root.schedule-filter(); }

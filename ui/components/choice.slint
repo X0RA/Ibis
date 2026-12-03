@@ -9,6 +9,7 @@ export component Choice inherits Rectangle {
     in property <image> icon;
     in property <string> suffix;
     in property <bool> active;
+    in property <bool> enabled: true;
     in property <bool> flexible: false;
     in property <length> popup-min-width: 210px;
     callback selected(int);
@@ -26,7 +27,7 @@ export component Choice inherits Rectangle {
     forward-focus:button;
     accessible-role:combobox;accessible-label:root.label;accessible-value:root.current-text + root.suffix;
     function choose(index:int){root.current-index=index;root.selected(index);popup.close();}
-    button := ToolButton { width:parent.width;height:parent.height;chip:true;active:root.active;icon:root.icon;right-inset:24px;text:root.current-text+root.suffix;align-left:true;clicked=>{root.cursor=clamp(root.current-index, 0, max(0, root.model.length - 1));root.reveal-cursor();popup.show();} }
+    button := ToolButton { width:parent.width;height:parent.height;chip:true;active:root.active;enabled:root.enabled;icon:root.icon;right-inset:24px;text:root.current-text+root.suffix;align-left:true;clicked=>{root.cursor=clamp(root.current-index, 0, max(0, root.model.length - 1));root.reveal-cursor();popup.show();} }
     Image { x:parent.width - 18px;y:8px;width:12px;height:12px;source:Icons.chevron;colorize:Theme.muted; }
     popup := PopupWindow {
         y:root.height + 4px;width:max(root.width,root.popup-min-width);height:root.menu-height + 8px;

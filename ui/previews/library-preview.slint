@@ -19,6 +19,8 @@ export component LibraryPreview inherits Window {
         {key:"codec",label:"HEVC (H.265)"},
         {key:"size",label:"≥ 10 MB"},
         {key:"gps",label:"Has GPS"},
+        {key:"exclude:.png",label:"Not .png"},
+        {key:"exclude:screenshot",label:"Not screenshot"},
     ];
     function mock-context-info(path: string) -> ContextItem {
         if path == "/Photos/Clip.mp4" {
@@ -64,8 +66,8 @@ export component LibraryPreview inherits Window {
         lens-options:["All lenses","RF 24-70mm f/2.8L IS USM","35mm f/1.4"]; lens-index:1;
         format-options:["All formats","CR3","JPEG","MP4"]; format-index:1;
         codec-options:["All codecs","AV1","H.264","HEVC (H.265)","JPEG","ProRes"]; codec-index:3;
-        size-min:"10"; gps-only:true;
-        active-chips:root.demo-chips; drawer-filter-count:8;
+        size-min:"10"; gps-only:true; exclude-filter:".png, screenshot";
+        active-chips:root.demo-chips; drawer-filter-count:9;
         visible-count:2; total-count:248;
         folder:"/Photos/WideDrawer"; images:root.rows;
         bands:[{label:"27 October 2026",count:2,offset:0,size:248,cells:root.rows}];

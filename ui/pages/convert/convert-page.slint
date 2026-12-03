@@ -66,6 +66,9 @@ export component ConvertPage inherits Rectangle {
     in-out property <bool> preserve-metadata: true;
     in-out property <bool> skip-if-larger: false;
     in-out property <bool> skip-same-format: false;
+    in-out property <bool> active-parallel: true;
+    in property <string> active-parallel-label: "Encode in parallel";
+    in property <string> active-parallel-warning;
 
     // Plan
     in property <int> actionable-count: 0;
@@ -130,8 +133,10 @@ export component ConvertPage inherits Rectangle {
     callback next-sample();
     callback run-test();
     callback clip-changed();
+    callback clip-released();
     callback inspect-frame-changed(float);
     callback play-clip();
+    callback toggle-active-parallel(bool);
     callback start();
     callback confirm-delete-start();
     callback cancel-delete-confirm();
@@ -183,6 +188,8 @@ export component ConvertPage inherits Rectangle {
                 HorizontalLayout {
                     padding-left: 12px;
                     padding-right: 12px;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
                     spacing: 10px;
 
                     ToolButton {
@@ -264,6 +271,7 @@ export component ConvertPage inherits Rectangle {
                     next-sample => { root.next-sample(); }
                     run-test => { root.run-test(); }
                     clip-changed => { root.clip-changed(); }
+                    clip-released => { root.clip-released(); }
                     inspect-frame-changed(v) => { root.inspect-frame-changed(v); }
                     play-clip => { root.play-clip(); }
                 }
@@ -321,6 +329,9 @@ export component ConvertPage inherits Rectangle {
                     preserve-metadata <=> root.preserve-metadata;
                     skip-if-larger <=> root.skip-if-larger;
                     skip-same-format <=> root.skip-same-format;
+                    active-parallel <=> root.active-parallel;
+                    active-parallel-label: root.active-parallel-label;
+                    active-parallel-warning: root.active-parallel-warning;
                     actionable-count: root.actionable-count;
                     plan-summary: root.plan-summary;
                     plan-warning: root.plan-warning;
@@ -333,6 +344,8 @@ export component ConvertPage inherits Rectangle {
                     delete-preset => { root.delete-preset(); }
                     choose-destination => { root.choose-destination(); }
                     select-destination(p) => { root.select-destination(p); }
+                    toggle-active-parallel(v) => { root.toggle-active-parallel(v); }
+                    open-settings => { root.open-settings(); }
                     run-test => { root.run-test(); }
                     start => { root.start(); }
                 }

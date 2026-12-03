@@ -1,5 +1,6 @@
 import { AppUpdateSettings } from "app-update-settings.slint";
-import { ScrollView } from "std-widgets.slint";
+import { CheckBox, ScrollView } from "std-widgets.slint";
+import { Choice } from "../../components/choice.slint";
 import { ToolButton, Separator } from "../../components/tool-button.slint";
 import { Icons } from "../../icons.slint";
 import { Theme } from "../../theme.slint";
@@ -40,12 +41,27 @@ export component SettingsPage inherits Rectangle {
     in property <string> return-label: root.return-to-viewer ? "Viewer" : "Library";
     in property <bool> import-supported:false;
     in property <bool> show-hidden-iphone-gallery:true;
+    in property <[string]> convert-parallel-worker-options: ["Auto", "2", "3", "4", "6", "8"];
+    in-out property <int> convert-parallel-workers-index: 0;
+    in-out property <bool> convert-parallel-jpeg: true;
+    in-out property <bool> convert-parallel-webp: true;
+    in-out property <bool> convert-parallel-png: true;
+    in-out property <bool> convert-parallel-avif: true;
+    in-out property <bool> convert-parallel-jxl: false;
+    in-out property <bool> convert-parallel-video: false;
+    in property <string> convert-parallel-workers-warning;
+    in property <string> convert-parallel-jxl-warning;
+    in property <string> convert-parallel-video-warning;
+    in property <string> convert-parallel-status;
     in property <string> status;
     in property <string> app-version;
     callback change-mode(bool);
     callback change-exiv2-default(bool);
     callback change-scan-filter(bool);
     callback change-show-hidden-gallery(bool);
+    callback change-convert-parallel-workers(int);
+    callback change-convert-parallel-format(string, bool);
+    callback reset-convert-parallel-defaults();
     callback close();
     background:Theme.background;
     forward-focus:app-records;
@@ -240,6 +256,154 @@ export component SettingsPage inherits Rectangle {
                                 active:!root.show-hidden-iphone-gallery;
                                 accessible-checkable:true;accessible-checked:!root.show-hidden-iphone-gallery;
                                 clicked=>{if root.show-hidden-iphone-gallery {root.change-show-hidden-gallery(false);}}
+                            }
+                        }
+                    }
+                }
+            }
+            VerticalLayout { spacing:10px;
+                Text { text:"CONVERT & COMPRESS";color:Theme.muted;font-size:11px;font-weight:600;letter-spacing:0.66px; }
+                convert-parallel-card := Rectangle {
+                    background:Theme.surface;border-radius:8px;border-width:1px;border-color:Theme.border;
+                    height:convert-parallel-col.preferred-height;
+                    convert-parallel-col := VerticalLayout {
+                        width:parent.width;
+                        spacing:0px;
+                        VerticalLayout {
+                            padding:18px;
+                            padding-top:16px;
+                            padding-bottom:14px;
+                            spacing:10px;
+                            HorizontalLayout {
+                                spacing:12px;
+                                VerticalLayout {
+                                    horizontal-stretch:1;
+                                    spacing:4px;
+                                    Text { text:"Parallel batch encoding";color:Theme.foreground;font-size:13px;font-weight:500;wrap:word-wrap; }
+                                    Text { text:"Run multiple conversions at once for formats that benefit. Per-encoder thread budgets are divided automatically.";color:Theme.secondary;font-size:12px;wrap:word-wrap; }
+                                }
+                                HorizontalLayout {
+                                    spacing:6px;
+                                    padding-top:4px;
+                                    padding-bottom:4px;
+                                    Choice {
+                                        model:root.convert-parallel-worker-options;
+                                        current-index <=> root.convert-parallel-workers-index;
+                                        label:"Concurrent jobs";
+                                        enabled:root.enabled;
+                                        selected(idx)=>{root.change-convert-parallel-workers(idx);}
+                                    }
+                                    ToolButton {
+                                        text:"Reset";
+                                        chip:true;
+                                        enabled:root.enabled;
+                                        clicked=>{root.reset-convert-parallel-defaults();}
+                                    }
+                                }
+                            }
+                            if root.convert-parallel-workers-warning!="": Text {
+                                text:root.convert-parallel-workers-warning;
+                                color:Theme.danger;
+                                font-size:12px;
+                                wrap:word-wrap;
+                            }
+                        }
+                        Rectangle { height:1px;background:Theme.border; }
+                        VerticalLayout {
+                            padding:18px;
+                            padding-top:14px;
+                            padding-bottom:14px;
+                            spacing:10px;
+
+                            HorizontalLayout {
+                                spacing:10px;
+                                CheckBox {
+                                    width:110px;
+                                    text:"JPEG";
+                                    enabled:root.enabled;
+                                    checked <=> root.convert-parallel-jpeg;
+                                    toggled=>{root.change-convert-parallel-format("jpeg", self.checked);}
+                                }
+                                Text { text:"Single-threaded encoder — large speedup when parallelized (recommended).";color:Theme.muted;font-size:12px;vertical-alignment:center;wrap:word-wrap;horizontal-stretch:1; }
+                            }
+                            HorizontalLayout {
+                                spacing:10px;
+                                CheckBox {
+                                    width:110px;
+                                    text:"WebP";
+                                    enabled:root.enabled;
+                                    checked <=> root.convert-parallel-webp;
+                                    toggled=>{root.change-convert-parallel-format("webp", self.checked);}
+                                }
+                                Text { text:"Minimal internal threading — large speedup when parallelized (recommended).";color:Theme.muted;font-size:12px;vertical-alignment:center;wrap:word-wrap;horizontal-stretch:1; }
+                            }
+                            HorizontalLayout {
+                                spacing:10px;
+                                CheckBox {
+                                    width:110px;
+                                    text:"PNG";
+                                    enabled:root.enabled;
+                                    checked <=> root.convert-parallel-png;
+                                    toggled=>{root.change-convert-parallel-format("png", self.checked);}
+                                }
+                                Text { text:"Speeds up Fast/Balanced PNG and metadata copying (recommended).";color:Theme.muted;font-size:12px;vertical-alignment:center;wrap:word-wrap;horizontal-stretch:1; }
+                            }
+                            HorizontalLayout {
+                                spacing:10px;
+                                CheckBox {
+                                    width:110px;
+                                    text:"AVIF";
+                                    enabled:root.enabled;
+                                    checked <=> root.convert-parallel-avif;
+                                    toggled=>{root.change-convert-parallel-format("avif", self.checked);}
+                                }
+                                Text { text:"Divides tile threads across jobs for better CPU utilization (recommended).";color:Theme.muted;font-size:12px;vertical-alignment:center;wrap:word-wrap;horizontal-stretch:1; }
+                            }
+                            VerticalLayout {
+                                spacing:4px;
+                                HorizontalLayout {
+                                    spacing:10px;
+                                    CheckBox {
+                                        width:110px;
+                                        text:"JPEG XL";
+                                        enabled:root.enabled;
+                                        checked <=> root.convert-parallel-jxl;
+                                        toggled=>{root.change-convert-parallel-format("jxl", self.checked);}
+                                    }
+                                    Text { text:"Off by default — libjxl already multithreads large photos internally.";color:Theme.muted;font-size:12px;vertical-alignment:center;wrap:word-wrap;horizontal-stretch:1; }
+                                }
+                                if root.convert-parallel-jxl-warning!="": Text {
+                                    text:root.convert-parallel-jxl-warning;
+                                    color:Theme.danger;
+                                    font-size:12px;
+                                    wrap:word-wrap;
+                                }
+                            }
+                            VerticalLayout {
+                                spacing:4px;
+                                HorizontalLayout {
+                                    spacing:10px;
+                                    CheckBox {
+                                        width:110px;
+                                        text:"Video";
+                                        enabled:root.enabled;
+                                        checked <=> root.convert-parallel-video;
+                                        toggled=>{root.change-convert-parallel-format("video", self.checked);}
+                                    }
+                                    Text { text:"Off by default — FFmpeg already saturates CPU cores or GPU encode engines.";color:Theme.muted;font-size:12px;vertical-alignment:center;wrap:word-wrap;horizontal-stretch:1; }
+                                }
+                                if root.convert-parallel-video-warning!="": Text {
+                                    text:root.convert-parallel-video-warning;
+                                    color:Theme.danger;
+                                    font-size:12px;
+                                    wrap:word-wrap;
+                                }
+                            }
+                            if root.convert-parallel-status!="": Text {
+                                text:root.convert-parallel-status;
+                                color:Theme.secondary;
+                                font-size:12px;
+                                wrap:word-wrap;
                             }
                         }
                     }

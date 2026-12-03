@@ -373,6 +373,26 @@ component FileSizeTraitsGroup inherits VerticalLayout {
     }
 }
 
+component ExcludeGroup inherits VerticalLayout {
+    in-out property <string> exclude-filter;
+    callback apply-filter();
+    callback schedule-filter();
+    horizontal-stretch: 1;
+    min-width: 180px;
+    spacing: 5px;
+    Text { text: "EXCLUDE"; color: Theme.muted; font-size: 10px; font-weight: 600; letter-spacing: 0.6px; }
+    Field {
+        horizontal-stretch: 1;
+        min-width: 160px;
+        show-clear: true;
+        placeholder: "Words or .ext (e.g. screenshot, .png)";
+        label: "Exclude terms or extensions";
+        text <=> root.exclude-filter;
+        edited(_) => { root.schedule-filter(); }
+        accepted => { root.apply-filter(); }
+    }
+}
+
 export component LibraryQuickFilterBar inherits Rectangle {
     in-out property <bool> filter-photos;
     in-out property <bool> filter-videos;
@@ -425,7 +445,7 @@ export component LibraryQuickFilterBar inherits Rectangle {
             min-width: 120px;
             icon: Icons.search;
             show-clear: true;
-            placeholder: "Search filename, camera, lens, codec…";
+            placeholder: "Search filename, camera, lens, codec… (-word or -.ext to exclude)";
             label: "Search library";
             text <=> root.search-filter;
             edited(_) => { root.schedule-filter(); }
@@ -474,13 +494,14 @@ export component LibraryFilterDrawer inherits Rectangle {
     in-out property <string> size-max;
     in-out property <int> orientation-filter;
     in-out property <bool> gps-only;
+    in-out property <string> exclude-filter;
     in property <string> filter-error;
     callback apply-filter();
     callback schedule-filter();
     callback apply-date-preset(int);
 
-    private property <bool> wide-drawer: root.width >= 1180px;
-    private property <bool> medium-drawer: root.width >= 760px && root.width < 1180px;
+    private property <bool> wide-drawer: root.width >= 1200px;
+    private property <bool> medium-drawer: root.width >= 760px && root.width < 1200px;
 
     background: Theme.background;
     height: min(drawer-content.preferred-height, max(96px, root.max-drawer-height)) + 1px;
@@ -552,6 +573,12 @@ export component LibraryFilterDrawer inherits Rectangle {
                         apply-filter => { root.apply-filter(); }
                         schedule-filter => { root.schedule-filter(); }
                     }
+                    DrawerDivider { }
+                    ExcludeGroup {
+                        exclude-filter <=> root.exclude-filter;
+                        apply-filter => { root.apply-filter(); }
+                        schedule-filter => { root.schedule-filter(); }
+                    }
                 }
             }
 
@@ -603,6 +630,11 @@ export component LibraryFilterDrawer inherits Rectangle {
                     apply-filter => { root.apply-filter(); }
                     schedule-filter => { root.schedule-filter(); }
                 }
+                ExcludeGroup {
+                    exclude-filter <=> root.exclude-filter;
+                    apply-filter => { root.apply-filter(); }
+                    schedule-filter => { root.schedule-filter(); }
+                }
             }
 
             // Narrow (< 760px): clean vertical stack
@@ -645,6 +677,11 @@ export component LibraryFilterDrawer inherits Rectangle {
                     size-max <=> root.size-max;
                     orientation-filter <=> root.orientation-filter;
                     gps-only <=> root.gps-only;
+                    apply-filter => { root.apply-filter(); }
+                    schedule-filter => { root.schedule-filter(); }
+                }
+                ExcludeGroup {
+                    exclude-filter <=> root.exclude-filter;
                     apply-filter => { root.apply-filter(); }
                     schedule-filter => { root.schedule-filter(); }
                 }

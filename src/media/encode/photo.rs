@@ -27,6 +27,7 @@ unsafe extern "C" {
         distance: f32,
         lossless: c_int,
         effort: c_int,
+        max_threads: c_int,
         out_buf: *mut *mut u8,
         out_len: *mut usize,
     ) -> c_int;
@@ -35,6 +36,7 @@ unsafe extern "C" {
         jpeg_len: usize,
         effort: c_int,
         store_metadata: c_int,
+        max_threads: c_int,
         out_buf: *mut *mut u8,
         out_len: *mut usize,
     ) -> c_int;
@@ -166,6 +168,17 @@ pub fn encode_rgba(
     source_jpeg_path: Option<&Path>,
     cancel: &Cancellation,
 ) -> Result<EncodedPhoto, String> {
+    encode_rgba_with_threads(rgba, config, preserve_metadata, source_jpeg_path, 0, cancel)
+}
+
+pub fn encode_rgba_with_threads(
+    rgba: &RgbaImage,
+    config: &PhotoConfig,
+    preserve_metadata: bool,
+    source_jpeg_path: Option<&Path>,
+    encode_threads: usize,
+    cancel: &Cancellation,
+) -> Result<EncodedPhoto, String> {
     cancel.check()?;
     let started = Instant::now();
 
@@ -178,8 +191,12 @@ pub fn encode_rgba(
         && let Some(jpeg_path) = source_jpeg_path
         && let Ok(jpeg_bytes) = std::fs::read(jpeg_path)
         && jpeg_bytes.starts_with(&[0xFF, 0xD8, 0xFF])
-        && let Ok(jxl_bytes) =
-            transcode_jpeg_to_jxl(&jpeg_bytes, config.effective_jxl_effort(), true)
+        && let Ok(jxl_bytes) = transcode_jpeg_to_jxl(
+            &jpeg_bytes,
+            config.effective_jxl_effort(),
+            true,
+            encode_threads,
+        )
     {
         cancel.check()?;
         return Ok(EncodedPhoto {
@@ -207,8 +224,8 @@ pub fn encode_rgba(
     let bytes = match config.format {
         PhotoFormat::Jpeg => encode_jpeg(working, config)?,
         PhotoFormat::Webp => encode_webp(working, config)?,
-        PhotoFormat::Avif => encode_avif(working, config)?,
-        PhotoFormat::Jxl => encode_jxl(working, config)?,
+        PhotoFormat::Avif => encode_avif(working, config, encode_threads)?,
+        PhotoFormat::Jxl => encode_jxl(working, config, encode_threads)?,
         PhotoFormat::Png => encode_png(working, config, preserve_metadata)?,
     };
     cancel.check()?;
@@ -343,12 +360,24 @@ fn try_encode_high_bit_depth_png(
     }))
 }
 
-/// Full source-to-bytes encode helper for batch jobs.
+/// Full source-to-bytes encode helper for tests and single-threaded callers.
+#[cfg(test)]
 pub fn encode_entry(
     entry: &ImageEntry,
     local_rotation: i32,
     config: &PhotoConfig,
     preserve_metadata: bool,
+    cancel: &Cancellation,
+) -> Result<EncodedPhoto, String> {
+    encode_entry_with_threads(entry, local_rotation, config, preserve_metadata, 0, cancel)
+}
+
+pub fn encode_entry_with_threads(
+    entry: &ImageEntry,
+    local_rotation: i32,
+    config: &PhotoConfig,
+    preserve_metadata: bool,
+    encode_threads: usize,
     cancel: &Cancellation,
 ) -> Result<EncodedPhoto, String> {
     let can_transcode_jpeg = entry.format.eq_ignore_ascii_case("JPEG")
@@ -363,9 +392,12 @@ pub fn encode_entry(
         && jpeg_bytes.starts_with(&[0xFF, 0xD8, 0xFF])
     {
         let started = Instant::now();
-        if let Ok(jxl_bytes) =
-            transcode_jpeg_to_jxl(&jpeg_bytes, config.effective_jxl_effort(), true)
-        {
+        if let Ok(jxl_bytes) = transcode_jpeg_to_jxl(
+            &jpeg_bytes,
+            config.effective_jxl_effort(),
+            true,
+            encode_threads,
+        ) {
             cancel.check()?;
             let (w, h) = image::ImageReader::with_format(
                 std::io::Cursor::new(&jpeg_bytes),
@@ -401,7 +433,14 @@ pub fn encode_entry(
 
     let (rgba, _, _) = decode_source_rgba(entry, local_rotation, config.bake_rotation, cancel)?;
     // Do not retry JPEG transcoding inside `encode_rgba` if it was already attempted above.
-    encode_rgba(&rgba, config, preserve_metadata, None, cancel)
+    encode_rgba_with_threads(
+        &rgba,
+        config,
+        preserve_metadata,
+        None,
+        encode_threads,
+        cancel,
+    )
 }
 
 fn encode_jpeg(img: &RgbaImage, config: &PhotoConfig) -> Result<Vec<u8>, String> {
@@ -456,17 +495,24 @@ fn encode_webp(img: &RgbaImage, config: &PhotoConfig) -> Result<Vec<u8>, String>
     Ok(mem.to_vec())
 }
 
-fn encode_avif(img: &RgbaImage, config: &PhotoConfig) -> Result<Vec<u8>, String> {
+fn encode_avif(
+    img: &RgbaImage,
+    config: &PhotoConfig,
+    encode_threads: usize,
+) -> Result<Vec<u8>, String> {
     let w = img.width() as usize;
     let h = img.height() as usize;
     let alpha = has_transparency(img);
     let quality = f32::from(config.quality.clamp(1, 100));
     let speed = config.effective_avif_speed();
-    let encoder = ravif::Encoder::new()
+    let mut encoder = ravif::Encoder::new()
         .with_quality(quality)
         .with_alpha_quality(quality.max(85.0))
         .with_speed(speed)
         .with_internal_color_model(ravif::ColorModel::YCbCr);
+    if encode_threads > 0 {
+        encoder = encoder.with_num_threads(Some(encode_threads));
+    }
 
     let encoded = if alpha {
         let pixels: Vec<rgb::RGBA8> = img
@@ -494,7 +540,11 @@ fn encode_avif(img: &RgbaImage, config: &PhotoConfig) -> Result<Vec<u8>, String>
     Ok(encoded.avif_file)
 }
 
-fn encode_jxl(img: &RgbaImage, config: &PhotoConfig) -> Result<Vec<u8>, String> {
+fn encode_jxl(
+    img: &RgbaImage,
+    config: &PhotoConfig,
+    encode_threads: usize,
+) -> Result<Vec<u8>, String> {
     let alpha = has_transparency(img);
     let rgb_buf;
     let (ptr_in, channels) = if alpha {
@@ -514,6 +564,7 @@ fn encode_jxl(img: &RgbaImage, config: &PhotoConfig) -> Result<Vec<u8>, String> 
             config.jxl_distance(),
             c_int::from(config.lossless),
             c_int::from(config.effective_jxl_effort()),
+            c_int::try_from(encode_threads).unwrap_or(0),
             &mut out_ptr,
             &mut out_len,
         )
@@ -531,6 +582,7 @@ fn transcode_jpeg_to_jxl(
     jpeg_bytes: &[u8],
     effort: u8,
     store_metadata: bool,
+    encode_threads: usize,
 ) -> Result<Vec<u8>, String> {
     let mut out_ptr: *mut u8 = ptr::null_mut();
     let mut out_len: usize = 0;
@@ -540,6 +592,7 @@ fn transcode_jpeg_to_jxl(
             jpeg_bytes.len(),
             c_int::from(effort),
             c_int::from(store_metadata),
+            c_int::try_from(encode_threads).unwrap_or(0),
             &mut out_ptr,
             &mut out_len,
         )
@@ -732,7 +785,7 @@ mod tests {
     fn jpeg_to_jxl_lossless_recompression_works_on_sample() {
         let sample = crate::test_image("common/sample.jpg");
         let bytes = std::fs::read(&sample).unwrap();
-        let jxl = transcode_jpeg_to_jxl(&bytes, 4, true).unwrap();
+        let jxl = transcode_jpeg_to_jxl(&bytes, 4, true, 0).unwrap();
         assert!(!jxl.is_empty());
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("recompressed.jxl");

@@ -339,6 +339,29 @@ pub fn encode_video(
     preserve_metadata: bool,
     clip: Option<(f64, f64)>,
     cancel: &AtomicBool,
+    on_progress: impl FnMut(VideoEncodeProgress),
+) -> Result<VideoEncodeResult, String> {
+    encode_video_with_threads(
+        input,
+        output,
+        config,
+        preserve_metadata,
+        clip,
+        0,
+        cancel,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_video_with_threads(
+    input: &Path,
+    output: &Path,
+    config: &VideoConfig,
+    preserve_metadata: bool,
+    clip: Option<(f64, f64)>,
+    encode_threads: usize,
+    cancel: &AtomicBool,
     mut on_progress: impl FnMut(VideoEncodeProgress),
 ) -> Result<VideoEncodeResult, String> {
     let caps = capabilities();
@@ -430,6 +453,19 @@ pub fn encode_video(
 
     // Video codec & encoder-specific pixel format and quality/speed settings
     cmd.args(["-c:v", &encoder.name]);
+    if encode_threads > 0 && !encoder.hardware {
+        let threads_str = encode_threads.to_string();
+        cmd.args(["-threads", &threads_str]);
+        match encoder.name.as_str() {
+            "libx265" => {
+                cmd.args(["-x265-params", &format!("pools={encode_threads}")]);
+            }
+            "libsvtav1" => {
+                cmd.args(["-svtav1-params", &format!("lp={encode_threads}")]);
+            }
+            _ => {}
+        }
+    }
     if !is_vaapi {
         let supports_ten_bit = !encoder.name.ends_with("_amf")
             && !matches!(
@@ -813,8 +849,16 @@ fn append_audio_args(
     }
 }
 
-/// Extracts a single native-resolution RGBA frame at `timestamp_secs` for pixel-peeping compare.
-pub fn extract_frame_rgba(path: &Path, timestamp_secs: f64) -> Result<RgbaImage, String> {
+/// Extracts a single native-resolution RGBA frame at `timestamp_secs`, killing the underlying
+/// FFmpeg process promptly if `cancel` flips while decoding.
+pub fn extract_frame_rgba_cancellable(
+    path: &Path,
+    timestamp_secs: f64,
+    cancel: &AtomicBool,
+) -> Result<RgbaImage, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
     let mut cmd = crate::runtime::tool("ffmpeg");
     cmd.args(["-hide_banner", "-v", "error"]);
     if timestamp_secs > 0.01 {
@@ -822,19 +866,78 @@ pub fn extract_frame_rgba(path: &Path, timestamp_secs: f64) -> Result<RgbaImage,
     }
     cmd.arg("-i")
         .arg(path)
-        .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"]);
-    let out = cmd
-        .output()
+        .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("Could not run FFmpeg for frame extraction: {e}"))?;
-    if !out.status.success() || out.stdout.is_empty() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or("Missing FFmpeg frame stdout pipe")?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or("Missing FFmpeg frame stderr pipe")?;
+
+    let child_arc = Arc::new(Mutex::new(Some(child)));
+    let done_watch = Arc::new(AtomicBool::new(false));
+    let killed_by_cancel = Arc::new(AtomicBool::new(false));
+    let mut png_bytes = Vec::new();
+    let mut stderr_text = String::new();
+
+    std::thread::scope(|scope| {
+        let child_watch = child_arc.clone();
+        let done_flag = done_watch.clone();
+        let killed_flag = killed_by_cancel.clone();
+        scope.spawn(move || {
+            while !done_flag.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) {
+                    killed_flag.store(true, Ordering::Relaxed);
+                    if let Some(ref mut c) = *child_watch.lock().unwrap() {
+                        let _ = c.kill();
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+
+        let stderr_handle = scope.spawn(move || {
+            let mut buf = String::new();
+            let _ = stderr.read_to_string(&mut buf);
+            buf
+        });
+
+        let _ = stdout.read_to_end(&mut png_bytes);
+        done_watch.store(true, Ordering::Relaxed);
+        stderr_text = stderr_handle.join().unwrap_or_default();
+    });
+
+    let mut child = child_arc.lock().unwrap().take().unwrap();
+    if cancel.load(Ordering::Relaxed) || killed_by_cancel.load(Ordering::Relaxed) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("Cancelled".into());
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("FFmpeg frame wait failed: {e}"))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
+    if !status.success() || png_bytes.is_empty() {
+        let err = stderr_text.trim().to_string();
         return Err(if err.is_empty() {
             "Could not extract video frame".into()
         } else {
             err
         });
     }
-    image::load_from_memory(&out.stdout)
+    image::load_from_memory(&png_bytes)
         .map(|img| img.to_rgba8())
         .map_err(|e| format!("Invalid extracted frame PNG: {e}"))
 }
@@ -912,8 +1015,13 @@ mod tests {
         let res = encode_video(&sample, &out, &cfg, true, Some((0.0, 1.0)), &cancel, |_| {});
         assert!(res.is_ok(), "encode_video failed: {res:?}");
         verify_encoded_video(&out, None).unwrap();
-        let frame = extract_frame_rgba(&out, 0.0).unwrap();
+        let frame = extract_frame_rgba_cancellable(&out, 0.0, &cancel).unwrap();
         assert!(frame.width() > 0 && frame.height() > 0);
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(
+            extract_frame_rgba_cancellable(&out, 0.0, &cancelled).unwrap_err(),
+            "Cancelled"
+        );
     }
 
     #[test]

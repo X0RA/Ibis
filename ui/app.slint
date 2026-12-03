@@ -41,6 +41,18 @@ export component AppWindow inherits Window {
     in property <bool> scan-by-extension: false;
     in property <string> scan-filter-cli-override;
     in property <string> scan-filter-settings-status;
+    in property <[string]> convert-parallel-worker-options: ["Auto", "2", "3", "4", "6", "8"];
+    in-out property <int> convert-parallel-workers-index: 0;
+    in-out property <bool> convert-parallel-jpeg: true;
+    in-out property <bool> convert-parallel-webp: true;
+    in-out property <bool> convert-parallel-png: true;
+    in-out property <bool> convert-parallel-avif: true;
+    in-out property <bool> convert-parallel-jxl: false;
+    in-out property <bool> convert-parallel-video: false;
+    in property <string> convert-parallel-workers-warning;
+    in property <string> convert-parallel-jxl-warning;
+    in property <string> convert-parallel-video-warning;
+    in property <string> convert-parallel-settings-status;
     in property <bool> edit-busy;
     in property <string> settings-status;
     in property <string> app-version;
@@ -64,6 +76,9 @@ export component AppWindow inherits Window {
     callback change-metadata-mode(bool);
     callback change-exiv2-default(bool);
     callback change-scan-filter(bool);
+    callback change-convert-parallel-workers(int);
+    callback change-convert-parallel-format(string, bool);
+    callback reset-convert-parallel-defaults();
 
     public function open-settings() {
         root.settings-open = true;
@@ -109,6 +124,7 @@ export component AppWindow inherits Window {
     in-out property <bool> filter-videos;
     in-out property <bool> filter-raw;
     in-out property <string> search-filter;
+    in-out property <string> exclude-filter;
     in-out property <int> rating-filter;
     in-out property <int> rating-mode;
     in-out property <int> rejected-filter;
@@ -470,6 +486,9 @@ export component AppWindow inherits Window {
     in-out property <bool> convert-preserve-metadata: true;
     in-out property <bool> convert-skip-if-larger: false;
     in-out property <bool> convert-skip-same-format: false;
+    in-out property <bool> convert-active-parallel: true;
+    in property <string> convert-active-parallel-label: "Encode in parallel";
+    in property <string> convert-active-parallel-warning;
     in property <int> convert-actionable-count: 0;
     in property <string> convert-plan-summary;
     in property <string> convert-plan-warning;
@@ -527,8 +546,10 @@ export component AppWindow inherits Window {
     callback convert-next-sample();
     callback convert-run-test();
     callback convert-clip-changed();
+    callback convert-clip-released();
     callback convert-inspect-frame-changed(float);
     callback convert-play-clip();
+    callback convert-toggle-active-parallel(bool);
     callback convert-start();
     callback convert-confirm-delete-start();
     callback convert-cancel-delete-confirm();
@@ -616,6 +637,7 @@ export component AppWindow inherits Window {
             grid <=> root.grid; group-mode <=> root.group-mode;
             filter-photos <=> root.filter-photos; filter-videos <=> root.filter-videos; filter-raw <=> root.filter-raw;
             search-filter <=> root.search-filter;
+            exclude-filter <=> root.exclude-filter;
             rating-filter <=> root.rating-filter; rating-mode <=> root.rating-mode;
             rejected-filter <=> root.rejected-filter;
             dim-width <=> root.dim-width; dim-width-op <=> root.dim-width-op;
@@ -921,6 +943,9 @@ export component AppWindow inherits Window {
             preserve-metadata <=> root.convert-preserve-metadata;
             skip-if-larger <=> root.convert-skip-if-larger;
             skip-same-format <=> root.convert-skip-same-format;
+            active-parallel <=> root.convert-active-parallel;
+            active-parallel-label: root.convert-active-parallel-label;
+            active-parallel-warning: root.convert-active-parallel-warning;
             actionable-count: root.convert-actionable-count;
             plan-summary: root.convert-plan-summary;
             plan-warning: root.convert-plan-warning;
@@ -978,8 +1003,10 @@ export component AppWindow inherits Window {
             next-sample => { root.convert-next-sample(); }
             run-test => { root.convert-run-test(); }
             clip-changed => { root.convert-clip-changed(); }
+            clip-released => { root.convert-clip-released(); }
             inspect-frame-changed(v) => { root.convert-inspect-frame-changed(v); }
             play-clip => { root.convert-play-clip(); }
+            toggle-active-parallel(v) => { root.convert-toggle-active-parallel(v); }
             start => { root.convert-start(); }
             confirm-delete-start => { root.convert-confirm-delete-start(); }
             cancel-delete-confirm => { root.convert-cancel-delete-confirm(); }
@@ -1126,10 +1153,25 @@ export component AppWindow inherits Window {
                 : "Import";
             import-supported: root.import-supported;
             show-hidden-iphone-gallery: root.show-hidden-iphone-gallery;
+            convert-parallel-worker-options: root.convert-parallel-worker-options;
+            convert-parallel-workers-index <=> root.convert-parallel-workers-index;
+            convert-parallel-jpeg <=> root.convert-parallel-jpeg;
+            convert-parallel-webp <=> root.convert-parallel-webp;
+            convert-parallel-png <=> root.convert-parallel-png;
+            convert-parallel-avif <=> root.convert-parallel-avif;
+            convert-parallel-jxl <=> root.convert-parallel-jxl;
+            convert-parallel-video <=> root.convert-parallel-video;
+            convert-parallel-workers-warning: root.convert-parallel-workers-warning;
+            convert-parallel-jxl-warning: root.convert-parallel-jxl-warning;
+            convert-parallel-video-warning: root.convert-parallel-video-warning;
+            convert-parallel-status: root.convert-parallel-settings-status;
             change-mode(value) => { root.change-metadata-mode(value); }
             change-exiv2-default(value) => { root.change-exiv2-default(value); }
             change-scan-filter(value) => { root.change-scan-filter(value); }
             change-show-hidden-gallery(value) => { root.change-show-hidden-gallery(value); }
+            change-convert-parallel-workers(idx) => { root.change-convert-parallel-workers(idx); }
+            change-convert-parallel-format(kind, enabled) => { root.change-convert-parallel-format(kind, enabled); }
+            reset-convert-parallel-defaults => { root.reset-convert-parallel-defaults(); }
             close => { root.close-settings(); }
         }
     }

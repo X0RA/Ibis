@@ -43,7 +43,7 @@ extern "C" {
 // ISOBMFF container (so EXIF/XMP boxes can be written cleanly by ExifTool).
 int photo_jxl_encode(const unsigned char *pixels, unsigned width, unsigned height,
                      unsigned channels, float distance, int lossless, int effort,
-                     unsigned char **out_buf, size_t *out_len) {
+                     int max_threads, unsigned char **out_buf, size_t *out_len) {
     if (!pixels || width == 0 || height == 0 || (channels != 3 && channels != 4) ||
         !out_buf || !out_len) {
         return -1;
@@ -55,6 +55,9 @@ int photo_jxl_encode(const unsigned char *pixels, unsigned width, unsigned heigh
     void *runner = JxlResizableParallelRunnerCreate(nullptr);
     if (runner) {
         uint32_t threads = JxlResizableParallelRunnerSuggestThreads(width, height);
+        if (max_threads > 0 && static_cast<uint32_t>(max_threads) < threads) {
+            threads = static_cast<uint32_t>(max_threads);
+        }
         JxlResizableParallelRunnerSetThreads(runner, threads);
         if (JxlEncoderSetParallelRunner(enc, JxlResizableParallelRunner, runner) != JXL_ENC_SUCCESS) {
             JxlEncoderDestroy(enc);
@@ -120,7 +123,7 @@ int photo_jxl_encode(const unsigned char *pixels, unsigned width, unsigned heigh
 // Losslessly recompresses a JPEG codestream into a JXL container (bit-reversible
 // when store_metadata is enabled). Preserves original JPEG metadata & ICC profile.
 int photo_jxl_transcode_jpeg(const unsigned char *jpeg_bytes, size_t jpeg_len,
-                             int effort, int store_metadata,
+                             int effort, int store_metadata, int max_threads,
                              unsigned char **out_buf, size_t *out_len) {
     if (!jpeg_bytes || jpeg_len == 0 || !out_buf || !out_len) return -1;
 
@@ -129,8 +132,11 @@ int photo_jxl_transcode_jpeg(const unsigned char *jpeg_bytes, size_t jpeg_len,
 
     void *runner = JxlResizableParallelRunnerCreate(nullptr);
     if (runner) {
-        JxlResizableParallelRunnerSetThreads(
-            runner, JxlResizableParallelRunnerSuggestThreads(2048, 2048));
+        uint32_t threads = JxlResizableParallelRunnerSuggestThreads(2048, 2048);
+        if (max_threads > 0 && static_cast<uint32_t>(max_threads) < threads) {
+            threads = static_cast<uint32_t>(max_threads);
+        }
+        JxlResizableParallelRunnerSetThreads(runner, threads);
         if (JxlEncoderSetParallelRunner(enc, JxlResizableParallelRunner, runner) != JXL_ENC_SUCCESS) {
             JxlEncoderDestroy(enc);
             JxlResizableParallelRunnerDestroy(runner);

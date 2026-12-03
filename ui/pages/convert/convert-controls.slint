@@ -67,6 +67,9 @@ export component ConvertControls inherits Rectangle {
     in-out property <bool> preserve-metadata: true;
     in-out property <bool> skip-if-larger: false;
     in-out property <bool> skip-same-format: false;
+    in-out property <bool> active-parallel: true;
+    in property <string> active-parallel-label: "Encode in parallel";
+    in property <string> active-parallel-warning;
 
     // Plan & compare state
     in property <int> actionable-count: 0;
@@ -82,6 +85,8 @@ export component ConvertControls inherits Rectangle {
     callback delete-preset();
     callback choose-destination();
     callback select-destination(string);
+    callback toggle-active-parallel(bool);
+    callback open-settings();
     callback run-test();
     callback start();
 
@@ -97,11 +102,16 @@ export component ConvertControls inherits Rectangle {
         height: 100%;
         spacing: 0px;
 
-        ScrollView {
+        controls-scroll := ScrollView {
             vertical-stretch: 1;
             horizontal-scrollbar-policy: always-off;
+            content-width: self.visible-width;
+            content-height: controls-col.preferred-height;
 
-            VerticalLayout {
+            controls-col := VerticalLayout {
+                x: 0px;
+                y: 0px;
+                width: controls-scroll.visible-width;
                 padding: 14px;
                 spacing: 12px;
                 alignment: LayoutAlignment.start;
@@ -400,7 +410,7 @@ export component ConvertControls inherits Rectangle {
                     }
 
                     if root.video-hw-available: CheckBox {
-                        text: "Use hardware encoder (" + root.video-hw-label + ")";
+                        text: "Hardware encoder (" + root.video-hw-label + ")";
                         checked <=> root.video-use-hw;
                         toggled => { root.config-changed(); }
                     }
@@ -612,6 +622,35 @@ export component ConvertControls inherits Rectangle {
                         checked <=> root.skip-same-format;
                         toggled => { root.config-changed(); }
                     }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        height: 24px;
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            height: 24px;
+                            clip: true;
+                            CheckBox {
+                                y: (parent.height - self.height) / 2;
+                                width: parent.width;
+                                text: root.active-parallel-label;
+                                checked <=> root.active-parallel;
+                                toggled => { root.toggle-active-parallel(self.checked); }
+                            }
+                        }
+                        ToolButton {
+                            text: "Tune…";
+                            height: 24px;
+                            content-inset: 6px;
+                            clicked => { root.open-settings(); }
+                        }
+                    }
+                    if root.active-parallel-warning != "": Text {
+                        text: root.active-parallel-warning;
+                        color: Theme.danger;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
                 }
 
                 // Plan preview & warnings
@@ -632,7 +671,7 @@ export component ConvertControls inherits Rectangle {
 
         // Sticky footer actions
         Rectangle {
-            height: 54px;
+            height: 48px;
             background: Theme.toolbar;
             Rectangle { y: 0px; width: parent.width; height: 1px; background: Theme.border; }
             HorizontalLayout {

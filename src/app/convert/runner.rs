@@ -17,14 +17,31 @@ use crate::media::{
 };
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{HashSet, VecDeque},
     fs,
     io::Read,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
+
+/// Concurrency limits for batch execution (photos and videos run in separate phases).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConvertConcurrency {
+    pub photo_workers: usize,
+    pub video_workers: usize,
+}
+
+impl Default for ConvertConcurrency {
+    fn default() -> Self {
+        Self {
+            photo_workers: 1,
+            video_workers: 1,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ConvertConflictPrompt {
@@ -84,12 +101,6 @@ pub struct ConvertSummary {
     pub destination: PathBuf,
     pub output_mode: OutputMode,
     pub undo: Option<ConvertUndoRecord>,
-}
-
-impl ConvertSummary {
-    pub fn bytes_saved(&self) -> i64 {
-        self.total_input_bytes as i64 - self.total_output_bytes as i64
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -284,25 +295,135 @@ fn source_snapshot(path: &Path) -> Option<SourceSnapshot> {
     Some((lm.len(), lm.modified().ok(), target))
 }
 
+fn target_key(path: &Path) -> String {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        path.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        path.to_string_lossy().into_owned()
+    }
+}
+
+fn unique_unreserved_target(dir: &Path, file_name: &str, reserved: &HashSet<String>) -> PathBuf {
+    let base = Path::new(file_name);
+    let stem = base
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "file".into());
+    let ext = base
+        .extension()
+        .map(|e| e.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    for n in 1u32..100_000 {
+        let name = if ext.is_empty() {
+            format!("{stem}-{n}")
+        } else {
+            format!("{stem}-{n}.{ext}")
+        };
+        let cand = dir.join(name);
+        if !crate::fileops::path_exists(&cand) && !reserved.contains(&target_key(&cand)) {
+            return cand;
+        }
+    }
+    crate::fileops::unique_target_path(dir, file_name, crate::fileops::SuffixStyle::Dash)
+}
+
+struct ConflictState {
+    remembered: Option<ConvertConflictAction>,
+    reserved: HashSet<String>,
+}
+
+struct ProgressState {
+    completed: usize,
+    bytes_saved: i64,
+    active: Vec<(usize, String, f32, String)>,
+}
+
+impl ProgressState {
+    fn emit_snapshot(
+        &self,
+        total: usize,
+        fallback_name: &str,
+        fallback_detail: &str,
+        emit: &(impl Fn(ConvertEvent) + Send + Sync),
+    ) {
+        let in_flight: f32 = self
+            .active
+            .iter()
+            .map(|(_, _, f, _)| f.clamp(0.0, 0.99))
+            .sum();
+        let (current_name, detail) = if self.active.len() > 1 {
+            let shown: Vec<&str> = self
+                .active
+                .iter()
+                .take(3)
+                .map(|(_, n, _, _)| n.as_str())
+                .collect();
+            let suffix = if self.active.len() > 3 { ", …" } else { "" };
+            (
+                format!(
+                    "Converting {} files… ({}{})",
+                    self.active.len(),
+                    shown.join(", "),
+                    suffix
+                ),
+                format!("{} parallel workers", self.active.len()),
+            )
+        } else if let Some((_, name, _, det)) = self.active.first() {
+            (name.clone(), det.clone())
+        } else {
+            (fallback_name.to_string(), fallback_detail.to_string())
+        };
+        emit(ConvertEvent::Progress {
+            completed: self.completed,
+            total,
+            current_name,
+            file_fraction: in_flight,
+            detail,
+            bytes_saved: self.bytes_saved,
+        });
+    }
+}
+
+#[derive(Default)]
+struct BatchAccum {
+    converted: usize,
+    skipped: usize,
+    failed: usize,
+    cancelled: bool,
+    total_input_bytes: u64,
+    total_output_bytes: u64,
+    first_error: Option<String>,
+    skip_notes: Vec<(usize, String)>,
+    replaced_paths: Vec<(usize, PathBuf, PathBuf)>,
+    created_paths: Vec<(usize, PathBuf)>,
+    undo_items: Vec<(usize, ConvertUndoItem)>,
+}
+
 /// Runs the planned batch conversion with safe temp encoding, post-metadata verification,
-/// journaled in-place replacement, and conflict handling.
+/// journaled in-place replacement, conflict handling, and optional per-phase parallelism.
 #[allow(clippy::too_many_arguments)]
 pub fn run_batch<G>(
     plan: &ConvertPlan,
     photo_cfg: &PhotoConfig,
     video_cfg: &VideoConfig,
     output_cfg: &OutputConfig,
+    concurrency: ConvertConcurrency,
     open_folder: &Path,
     conflict_gate: &ConvertConflictGate,
     cancel: Arc<AtomicBool>,
     emit: impl Fn(ConvertEvent) + Send + Sync,
-    make_guard: impl Fn(Vec<PathBuf>) -> G,
+    make_guard: impl Fn(Vec<PathBuf>) -> G + Sync,
 ) -> ConvertSummary {
     run_batch_in(
         plan,
         photo_cfg,
         video_cfg,
         output_cfg,
+        concurrency,
         open_folder,
         &crate::paths::data_dir(),
         conflict_gate,
@@ -318,27 +439,71 @@ pub fn run_batch_in<G>(
     photo_cfg: &PhotoConfig,
     video_cfg: &VideoConfig,
     output_cfg: &OutputConfig,
+    concurrency: ConvertConcurrency,
     open_folder: &Path,
     data_dir: &Path,
     conflict_gate: &ConvertConflictGate,
     cancel: Arc<AtomicBool>,
     emit: impl Fn(ConvertEvent) + Send + Sync,
-    make_guard: impl Fn(Vec<PathBuf>) -> G,
+    make_guard: impl Fn(Vec<PathBuf>) -> G + Sync,
 ) -> ConvertSummary {
     let journal = ConvertJournal::open(process_journal_path(data_dir));
     let total = plan.items.len();
-    let mut summary = ConvertSummary {
-        destination: output_cfg.destination.clone(),
-        output_mode: output_cfg.mode,
-        ..ConvertSummary::default()
-    };
-    let mut undo_items: Vec<ConvertUndoItem> = Vec::new();
-    let mut remembered_conflict: Option<ConvertConflictAction> = None;
+
+    let accum = Mutex::new(BatchAccum::default());
+    let progress = Mutex::new(ProgressState {
+        completed: 0,
+        bytes_saved: 0,
+        active: Vec::new(),
+    });
+    let mut initial_reserved = HashSet::new();
+    for item in &plan.items {
+        if item.skip_reason.is_none() {
+            initial_reserved.insert(target_key(&item.target));
+        }
+    }
+    let conflict_state = Mutex::new(ConflictState {
+        remembered: None,
+        reserved: initial_reserved,
+    });
+
+    let mut photo_items: Vec<(usize, &PlannedConvertItem)> = Vec::new();
+    let mut video_items: Vec<(usize, &PlannedConvertItem)> = Vec::new();
 
     for (idx, item) in plan.items.iter().enumerate() {
+        if let Some(ref reason) = item.skip_reason {
+            let file_name = item
+                .entry
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            {
+                let mut a = accum.lock().unwrap();
+                a.skipped += 1;
+                if a.skip_notes.len() < 12 {
+                    a.skip_notes.push((idx, format!("{file_name}: {reason}")));
+                }
+            }
+            let mut p = progress.lock().unwrap();
+            p.completed += 1;
+            p.emit_snapshot(total, &file_name, &format!("Skipped · {reason}"), &emit);
+        } else if item.entry.video {
+            video_items.push((idx, item));
+        } else {
+            photo_items.push((idx, item));
+        }
+    }
+
+    let cores = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .max(1);
+
+    let process_one = |idx: usize, item: &PlannedConvertItem, encode_threads: usize| {
         if cancel.load(Ordering::Relaxed) {
-            summary.cancelled = true;
-            break;
+            accum.lock().unwrap().cancelled = true;
+            return;
         }
         let file_name = item
             .entry
@@ -346,112 +511,126 @@ pub fn run_batch_in<G>(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let start_detail = if item.entry.video {
+            "Encoding video…".to_string()
+        } else {
+            format!("Encoding {}…", photo_cfg.format.label())
+        };
 
-        if let Some(ref reason) = item.skip_reason {
-            summary.skipped += 1;
-            if summary.skip_notes.len() < 12 {
-                summary.skip_notes.push(format!("{file_name}: {reason}"));
-            }
-            emit(ConvertEvent::Progress {
-                completed: idx + 1,
-                total,
-                current_name: file_name,
-                file_fraction: 1.0,
-                detail: format!("Skipped · {reason}"),
-                bytes_saved: summary.bytes_saved(),
-            });
-            continue;
+        {
+            let mut p = progress.lock().unwrap();
+            p.active
+                .push((idx, file_name.clone(), 0.0, start_detail.clone()));
+            p.emit_snapshot(total, &file_name, &start_detail, &emit);
         }
 
-        emit(ConvertEvent::Progress {
-            completed: idx,
-            total,
-            current_name: file_name.clone(),
-            file_fraction: 0.0,
-            detail: if item.entry.video {
-                "Encoding video…".into()
-            } else {
-                format!("Encoding {}…", photo_cfg.format.label())
-            },
-            bytes_saved: summary.bytes_saved(),
-        });
+        let finish_item = |detail_override: Option<&str>, bytes_saved_delta: i64| {
+            let mut p = progress.lock().unwrap();
+            p.active.retain(|(i, _, _, _)| *i != idx);
+            p.completed += 1;
+            p.bytes_saved = p.bytes_saved.saturating_add(bytes_saved_delta);
+            let fallback_buf;
+            let detail = match detail_override {
+                Some(d) => d,
+                None => {
+                    fallback_buf = format!("{} / {}", p.completed, total);
+                    &fallback_buf
+                }
+            };
+            p.emit_snapshot(total, &file_name, detail, &emit);
+        };
 
         let mut target = item.target.clone();
         if let Some(parent) = target.parent()
             && let Err(err) = fs::create_dir_all(parent)
         {
-            summary.failed += 1;
-            if summary.first_error.is_none() {
-                summary.first_error = Some(format!("{file_name}: {err}"));
+            {
+                let mut a = accum.lock().unwrap();
+                a.failed += 1;
+                if a.first_error.is_none() {
+                    a.first_error = Some(format!("{file_name}: {err}"));
+                }
             }
-            continue;
+            finish_item(Some("Failed"), 0);
+            return;
         }
 
-        // Resolve disk collision up front when target != source (never clobber an unrelated sibling).
-        if !item.same_path_replace && crate::fileops::path_exists(&target) {
-            let action = match output_cfg.collision {
-                CollisionPolicy::AutoRename => ConvertConflictAction::Rename,
-                CollisionPolicy::Skip => ConvertConflictAction::Skip,
-                CollisionPolicy::Ask => {
-                    if let Some(rem) = remembered_conflict {
-                        rem
-                    } else {
+        // Resolve disk collision under a shared lock so parallel workers never prompt
+        // simultaneously or pick the same auto-renamed `-1` target (intentionally pauses
+        // sibling workers while a conflict dialog is open, matching sequential UX).
+        if !item.same_path_replace {
+            let mut cs = conflict_state.lock().unwrap();
+            if crate::fileops::path_exists(&target) {
+                let action = match output_cfg.collision {
+                    CollisionPolicy::AutoRename => ConvertConflictAction::Rename,
+                    CollisionPolicy::Skip => ConvertConflictAction::Skip,
+                    CollisionPolicy::Ask => {
+                        if let Some(rem) = cs.remembered {
+                            rem
+                        } else {
+                            let dir = target.parent().unwrap_or_else(|| Path::new("."));
+                            let tname = target
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| file_name.clone());
+                            let renamed = unique_unreserved_target(dir, &tname, &cs.reserved);
+                            let renamed_name = renamed
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or(tname.clone());
+                            let existing_size = fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+                            let remaining_count = {
+                                let p = progress.lock().unwrap();
+                                total.saturating_sub(p.completed + 1)
+                            };
+                            emit(ConvertEvent::Conflict(ConvertConflictPrompt {
+                                file_name: tname,
+                                target_path: target.to_string_lossy().into_owned(),
+                                renamed_name,
+                                existing_size,
+                                incoming_size: item.original_size,
+                                remaining_count,
+                            }));
+                            let Some(reply) = conflict_gate.wait(|| cancel.load(Ordering::Relaxed))
+                            else {
+                                accum.lock().unwrap().cancelled = true;
+                                drop(cs);
+                                let mut p = progress.lock().unwrap();
+                                p.active.retain(|(i, _, _, _)| *i != idx);
+                                return;
+                            };
+                            if reply.apply_to_all {
+                                cs.remembered = Some(reply.action);
+                            }
+                            reply.action
+                        }
+                    }
+                };
+                match action {
+                    ConvertConflictAction::Skip => {
+                        drop(cs);
+                        {
+                            let mut a = accum.lock().unwrap();
+                            a.skipped += 1;
+                            if a.skip_notes.len() < 12 {
+                                a.skip_notes.push((
+                                    idx,
+                                    format!("{file_name}: destination already exists"),
+                                ));
+                            }
+                        }
+                        finish_item(Some("Skipped · destination exists"), 0);
+                        return;
+                    }
+                    ConvertConflictAction::Rename => {
                         let dir = target.parent().unwrap_or_else(|| Path::new("."));
                         let tname = target
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_else(|| file_name.clone());
-                        let renamed = crate::fileops::unique_target_path(
-                            dir,
-                            &tname,
-                            crate::fileops::SuffixStyle::Dash,
-                        );
-                        let renamed_name = renamed
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or(tname.clone());
-                        let existing_size = fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
-                        emit(ConvertEvent::Conflict(ConvertConflictPrompt {
-                            file_name: tname,
-                            target_path: target.to_string_lossy().into_owned(),
-                            renamed_name,
-                            existing_size,
-                            incoming_size: item.original_size,
-                            remaining_count: total.saturating_sub(idx + 1),
-                        }));
-                        let Some(reply) = conflict_gate.wait(|| cancel.load(Ordering::Relaxed))
-                        else {
-                            summary.cancelled = true;
-                            break;
-                        };
-                        if reply.apply_to_all {
-                            remembered_conflict = Some(reply.action);
-                        }
-                        reply.action
+                        target = unique_unreserved_target(dir, &tname, &cs.reserved);
+                        cs.reserved.insert(target_key(&target));
                     }
-                }
-            };
-            match action {
-                ConvertConflictAction::Skip => {
-                    summary.skipped += 1;
-                    if summary.skip_notes.len() < 12 {
-                        summary
-                            .skip_notes
-                            .push(format!("{file_name}: destination already exists"));
-                    }
-                    continue;
-                }
-                ConvertConflictAction::Rename => {
-                    let dir = target.parent().unwrap_or_else(|| Path::new("."));
-                    let tname = target
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| file_name.clone());
-                    target = crate::fileops::unique_target_path(
-                        dir,
-                        &tname,
-                        crate::fileops::SuffixStyle::Dash,
-                    );
                 }
             }
         }
@@ -477,16 +656,15 @@ pub fn run_batch_in<G>(
             photo_cfg,
             video_cfg,
             output_cfg,
+            encode_threads,
             &cancel,
             |frac, detail| {
-                emit(ConvertEvent::Progress {
-                    completed: idx,
-                    total,
-                    current_name: file_name.clone(),
-                    file_fraction: frac,
-                    detail,
-                    bytes_saved: summary.bytes_saved(),
-                });
+                let mut p = progress.lock().unwrap();
+                if let Some(slot) = p.active.iter_mut().find(|(i, _, _, _)| *i == idx) {
+                    slot.2 = frac;
+                    slot.3 = detail.clone();
+                }
+                p.emit_snapshot(total, &file_name, &detail, &emit);
             },
         );
 
@@ -496,14 +674,20 @@ pub fn run_batch_in<G>(
                 let _ = fs::remove_file(&tmp_path);
                 journal.finish(seq);
                 if cancel.load(Ordering::Relaxed) || err == "Cancelled" {
-                    summary.cancelled = true;
-                    break;
+                    accum.lock().unwrap().cancelled = true;
+                    let mut p = progress.lock().unwrap();
+                    p.active.retain(|(i, _, _, _)| *i != idx);
+                    return;
                 }
-                summary.failed += 1;
-                if summary.first_error.is_none() {
-                    summary.first_error = Some(format!("{file_name}: {err}"));
+                {
+                    let mut a = accum.lock().unwrap();
+                    a.failed += 1;
+                    if a.first_error.is_none() {
+                        a.first_error = Some(format!("{file_name}: {err}"));
+                    }
                 }
-                continue;
+                finish_item(Some("Failed"), 0);
+                return;
             }
         };
 
@@ -511,30 +695,31 @@ pub fn run_batch_in<G>(
         if output_cfg.skip_if_larger && item.original_size > 0 && out_size >= item.original_size {
             let _ = fs::remove_file(&tmp_path);
             journal.finish(seq);
-            summary.skipped += 1;
-            if summary.skip_notes.len() < 12 {
-                summary.skip_notes.push(format!(
-                    "{file_name}: output ({}) was not smaller than original ({})",
-                    crate::media::encode::format_bytes(out_size),
-                    crate::media::encode::format_bytes(item.original_size)
-                ));
+            {
+                let mut a = accum.lock().unwrap();
+                a.skipped += 1;
+                if a.skip_notes.len() < 12 {
+                    a.skip_notes.push((
+                        idx,
+                        format!(
+                            "{file_name}: output ({}) was not smaller than original ({})",
+                            crate::media::encode::format_bytes(out_size),
+                            crate::media::encode::format_bytes(item.original_size)
+                        ),
+                    ));
+                }
             }
-            emit(ConvertEvent::Progress {
-                completed: idx + 1,
-                total,
-                current_name: file_name,
-                file_fraction: 1.0,
-                detail: "Skipped · output larger".into(),
-                bytes_saved: summary.bytes_saved(),
-            });
-            continue;
+            finish_item(Some("Skipped · output larger"), 0);
+            return;
         }
 
         if cancel.load(Ordering::Relaxed) {
             let _ = fs::remove_file(&tmp_path);
             journal.finish(seq);
-            summary.cancelled = true;
-            break;
+            accum.lock().unwrap().cancelled = true;
+            let mut p = progress.lock().unwrap();
+            p.active.retain(|(i, _, _, _)| *i != idx);
+            return;
         }
 
         // For in-place replacement, verify the original was not modified externally while
@@ -542,16 +727,20 @@ pub fn run_batch_in<G>(
         if output_cfg.mode.is_in_place() && source_snapshot(&item.entry.path) != src_before {
             let _ = fs::remove_file(&tmp_path);
             journal.finish(seq);
-            summary.skipped += 1;
-            if summary.skip_notes.len() < 12 {
-                summary.skip_notes.push(format!(
-                    "{file_name}: original file changed during conversion (skipped)"
-                ));
+            {
+                let mut a = accum.lock().unwrap();
+                a.skipped += 1;
+                if a.skip_notes.len() < 12 {
+                    a.skip_notes.push((
+                        idx,
+                        format!("{file_name}: original file changed during conversion (skipped)"),
+                    ));
+                }
             }
-            continue;
+            finish_item(Some("Skipped · changed externally"), 0);
+            return;
         }
 
-        // Commit according to output mode.
         let commit_res = commit_temp_file(
             item,
             &tmp_path,
@@ -566,45 +755,112 @@ pub fn run_batch_in<G>(
 
         journal.finish(seq);
 
-        match commit_res {
+        let (detail_override, bytes_saved_delta) = match commit_res {
             Ok(maybe_undo) => {
-                summary.converted += 1;
-                summary.total_input_bytes =
-                    summary.total_input_bytes.saturating_add(item.original_size);
-                summary.total_output_bytes = summary.total_output_bytes.saturating_add(out_size);
+                let mut a = accum.lock().unwrap();
+                a.converted += 1;
+                a.total_input_bytes = a.total_input_bytes.saturating_add(item.original_size);
+                a.total_output_bytes = a.total_output_bytes.saturating_add(out_size);
                 if output_cfg.mode.is_in_place() {
-                    summary
-                        .replaced_paths
-                        .push((item.entry.path.clone(), target.clone()));
+                    a.replaced_paths
+                        .push((idx, item.entry.path.clone(), target.clone()));
                 } else {
-                    summary.created_paths.push(target.clone());
+                    a.created_paths.push((idx, target.clone()));
                 }
                 if let Some(undo_item) = maybe_undo {
-                    undo_items.push(undo_item);
+                    a.undo_items.push((idx, undo_item));
                 }
+                (None, (item.original_size as i64) - (out_size as i64))
             }
             Err(err) => {
                 let _ = fs::remove_file(&tmp_path);
-                summary.failed += 1;
-                if summary.first_error.is_none() {
-                    summary.first_error = Some(format!("{file_name}: {err}"));
+                let mut a = accum.lock().unwrap();
+                a.failed += 1;
+                if a.first_error.is_none() {
+                    a.first_error = Some(format!("{file_name}: {err}"));
                 }
+                (Some("Failed"), 0)
             }
+        };
+
+        finish_item(detail_override, bytes_saved_delta);
+    };
+
+    let run_phase = |items: &[(usize, &PlannedConvertItem)], requested_workers: usize| {
+        if items.is_empty() {
+            return;
         }
-
-        emit(ConvertEvent::Progress {
-            completed: idx + 1,
-            total,
-            current_name: file_name,
-            file_fraction: 1.0,
-            detail: format!("{} / {}", idx + 1, total),
-            bytes_saved: summary.bytes_saved(),
+        if cancel.load(Ordering::Relaxed) {
+            accum.lock().unwrap().cancelled = true;
+            return;
+        }
+        let workers = requested_workers.max(1).min(items.len());
+        let encode_threads = if workers > 1 {
+            (cores / workers).max(1)
+        } else {
+            0
+        };
+        if workers <= 1 {
+            for &(idx, item) in items {
+                if cancel.load(Ordering::Relaxed) {
+                    accum.lock().unwrap().cancelled = true;
+                    break;
+                }
+                process_one(idx, item, 0);
+            }
+            return;
+        }
+        let queue = Mutex::new(VecDeque::from(items.to_vec()));
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            accum.lock().unwrap().cancelled = true;
+                            break;
+                        }
+                        let next = queue.lock().unwrap().pop_front();
+                        let Some((idx, item)) = next else { break };
+                        process_one(idx, item, encode_threads);
+                    }
+                });
+            }
         });
-    }
+    };
 
-    if !undo_items.is_empty() {
-        summary.undo = Some(ConvertUndoRecord { items: undo_items });
-    }
+    run_phase(&photo_items, concurrency.photo_workers);
+    run_phase(&video_items, concurrency.video_workers);
+
+    let mut a = accum.into_inner().unwrap();
+    // Only report cancellation when at least one planned item did not reach a terminal
+    // outcome (so a late Cancel pressed while the final item commits still reports complete).
+    a.cancelled = (a.cancelled || cancel.load(Ordering::Relaxed))
+        && (a.converted + a.skipped + a.failed < total);
+    a.skip_notes.sort_by_key(|(idx, _)| *idx);
+    a.replaced_paths.sort_by_key(|(idx, _, _)| *idx);
+    a.created_paths.sort_by_key(|(idx, _)| *idx);
+    a.undo_items.sort_by_key(|(idx, _)| *idx);
+
+    let undo_items: Vec<ConvertUndoItem> = a.undo_items.into_iter().map(|(_, u)| u).collect();
+    let summary = ConvertSummary {
+        converted: a.converted,
+        skipped: a.skipped,
+        failed: a.failed,
+        cancelled: a.cancelled,
+        total_input_bytes: a.total_input_bytes,
+        total_output_bytes: a.total_output_bytes,
+        destination: output_cfg.destination.clone(),
+        output_mode: output_cfg.mode,
+        first_error: a.first_error,
+        skip_notes: a.skip_notes.into_iter().map(|(_, s)| s).collect(),
+        replaced_paths: a
+            .replaced_paths
+            .into_iter()
+            .map(|(_, o, t)| (o, t))
+            .collect(),
+        created_paths: a.created_paths.into_iter().map(|(_, p)| p).collect(),
+        undo: (!undo_items.is_empty()).then_some(ConvertUndoRecord { items: undo_items }),
+    };
 
     emit(ConvertEvent::Done(summary.clone()));
     summary
@@ -612,23 +868,26 @@ pub fn run_batch_in<G>(
 
 /// Encodes one item to `tmp_path`, applies metadata + timestamps, and verifies readability.
 /// Returns `Ok(baked_rotation)` indicating whether Ibis's local rotation was baked into pixels.
+#[allow(clippy::too_many_arguments)]
 fn encode_single_to_temp(
     item: &PlannedConvertItem,
     tmp_path: &Path,
     photo_cfg: &PhotoConfig,
     video_cfg: &VideoConfig,
     output_cfg: &OutputConfig,
+    encode_threads: usize,
     cancel: &Arc<AtomicBool>,
     mut on_progress: impl FnMut(f32, String),
 ) -> Result<bool, String> {
     if item.entry.video {
         let total_dur = video::probe_duration_secs(&item.entry).unwrap_or(0.0);
-        video::encode_video(
+        video::encode_video_with_threads(
             &item.entry.path,
             tmp_path,
             video_cfg,
             output_cfg.preserve_metadata,
             None,
+            encode_threads,
             cancel,
             |prog| {
                 let frac = if total_dur > 0.1 {
@@ -682,11 +941,12 @@ fn encode_single_to_temp(
             generation: gen_counter,
             id: 0,
         };
-        let encoded_res = photo::encode_entry(
+        let encoded_res = photo::encode_entry_with_threads(
             &item.entry,
             item.edit.rotation,
             photo_cfg,
             output_cfg.preserve_metadata,
+            encode_threads,
             &dec_cancel,
         );
         done.store(true, Ordering::Relaxed);
@@ -1038,6 +1298,7 @@ mod tests {
             &photo_cfg,
             &VideoConfig::default(),
             &output_save,
+            ConvertConcurrency::default(),
             &src_dir,
             &data_dir,
             &gate,
@@ -1075,6 +1336,7 @@ mod tests {
             &photo_cfg,
             &VideoConfig::default(),
             &output_del,
+            ConvertConcurrency::default(),
             &src_dir,
             &data_dir,
             &gate,
@@ -1113,6 +1375,7 @@ mod tests {
                 &photo_cfg,
                 &VideoConfig::default(),
                 &output_del,
+                ConvertConcurrency::default(),
                 &src_dir,
                 &data_dir,
                 &gate,
@@ -1124,6 +1387,79 @@ mod tests {
             let out_webp = src_dir.join("private.webp");
             let mode = fs::metadata(&out_webp).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "private 0600 permissions must be preserved");
+        }
+    }
+
+    #[test]
+    fn parallel_photo_batch_converts_all_files_deterministically() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        let out_dir = dir.path().join("out");
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let mut paths = Vec::new();
+        let mut all = Vec::new();
+        for i in 0..4 {
+            let p = src_dir.join(format!("img_{i}.jpg"));
+            fs::copy(crate::test_image("common/sample.jpg"), &p).unwrap();
+            let entry = crate::media::inspect_file(&p, crate::media::ExifDecoder::Auto, false);
+            paths.push(p);
+            all.push(entry);
+        }
+
+        let photo_cfg = PhotoConfig {
+            format: PhotoFormat::Webp,
+            quality: 80,
+            speed: SpeedPreset::Fast,
+            ..PhotoConfig::default()
+        };
+        let output_save = OutputConfig {
+            mode: OutputMode::SaveToFolder,
+            destination: out_dir.clone(),
+            preserve_metadata: false,
+            ..OutputConfig::default()
+        };
+        let plan = build_plan(
+            &paths,
+            &all,
+            &HashMap::new(),
+            &HashMap::new(),
+            false,
+            &src_dir,
+            &photo_cfg,
+            &VideoConfig::default(),
+            &output_save,
+            true,
+            true,
+        );
+        let gate = ConvertConflictGate::new();
+        let summary = run_batch_in(
+            &plan,
+            &photo_cfg,
+            &VideoConfig::default(),
+            &output_save,
+            ConvertConcurrency {
+                photo_workers: 3,
+                video_workers: 1,
+            },
+            &src_dir,
+            &data_dir,
+            &gate,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+            |_| (),
+        );
+        assert_eq!(summary.converted, 4);
+        assert_eq!(summary.failed, 0);
+        assert_eq!(summary.created_paths.len(), 4);
+        for (i, created) in summary.created_paths.iter().enumerate() {
+            assert!(created.is_file());
+            assert_eq!(
+                created.file_name().unwrap().to_string_lossy(),
+                format!("img_{i}.webp"),
+                "created paths should be sorted deterministically by plan order"
+            );
         }
     }
 }
