@@ -142,6 +142,7 @@ impl Drop for Texture {
 struct Renderer {
     ctx: *mut sys::mpv_render_context,
     gl: Rc<glow::Context>,
+    max_texture_size: u32,
     texture: Option<Texture>,
     _redraw: Box<Redraw>,
     // Own the mpv core until AFTER freeing its rendering context.
@@ -157,6 +158,8 @@ impl Renderer {
             let gl = Rc::new(glow::Context::from_loader_function_cstr(|name| {
                 loader(name)
             }));
+            let max_texture_size =
+                gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE).clamp(1, 8192) as u32;
             let mut init = sys::mpv_opengl_init_params {
                 get_proc_address: Some(get_proc),
                 get_proc_address_ctx: (&loader as *const &Loader<'_>).cast_mut().cast(),
@@ -198,6 +201,7 @@ impl Renderer {
             Ok(Self {
                 ctx,
                 gl,
+                max_texture_size,
                 texture: None,
                 _redraw: redraw,
                 _core: core,
@@ -231,10 +235,7 @@ impl Renderer {
                 }
                 return Ok(());
             }
-            let limit = self
-                .gl
-                .get_parameter_i32(glow::MAX_TEXTURE_SIZE)
-                .clamp(1, 8192) as u32;
+            let limit = self.max_texture_size;
             let size = (
                 window.get_video_texture_width().max(1.0) as u32,
                 window.get_video_texture_height().max(1.0) as u32,

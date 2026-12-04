@@ -92,7 +92,45 @@ void ibis_afc_free_dir(char **entries, size_t count) {
     free(entries);
 }
 
+#include <pthread.h>
+
+#include <time.h>
+
+#define IBIS_NAME_CACHE_SIZE 16
+#define IBIS_NAME_CACHE_TTL_SECS 60
+static pthread_mutex_t ibis_name_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+    char udid[128];
+    char name[128];
+    time_t fetched_at;
+    int used;
+} ibis_name_cache[IBIS_NAME_CACHE_SIZE];
+static size_t ibis_name_cache_next = 0;
+
+static time_t ibis_monotonic_secs(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return ts.tv_sec;
+    }
+    return time(NULL);
+}
+
 static char *query_device_name(const char *udid) {
+    time_t now = ibis_monotonic_secs();
+    if (udid && udid[0] != '\0') {
+        pthread_mutex_lock(&ibis_name_cache_mu);
+        for (size_t i = 0; i < IBIS_NAME_CACHE_SIZE; i++) {
+            if (ibis_name_cache[i].used &&
+                strcmp(ibis_name_cache[i].udid, udid) == 0 &&
+                (now - ibis_name_cache[i].fetched_at) < IBIS_NAME_CACHE_TTL_SECS) {
+                char *hit = ibis_strdup_safe(ibis_name_cache[i].name);
+                pthread_mutex_unlock(&ibis_name_cache_mu);
+                return hit;
+            }
+        }
+        pthread_mutex_unlock(&ibis_name_cache_mu);
+    }
+
     idevice_t dev = NULL;
     if (idevice_new_with_options(&dev, udid, IDEVICE_LOOKUP_USBMUX) != IDEVICE_E_SUCCESS || !dev) {
         return ibis_strdup_safe("iPhone / iPad");
@@ -109,6 +147,25 @@ static char *query_device_name(const char *udid) {
     idevice_free(dev);
     if (name && name[0] != '\0') {
         char *copy = ibis_strdup_safe(name);
+        if (udid && strlen(udid) < sizeof(ibis_name_cache[0].udid) &&
+            strlen(name) < sizeof(ibis_name_cache[0].name)) {
+            pthread_mutex_lock(&ibis_name_cache_mu);
+            size_t slot = IBIS_NAME_CACHE_SIZE;
+            for (size_t i = 0; i < IBIS_NAME_CACHE_SIZE; i++) {
+                if (ibis_name_cache[i].used && strcmp(ibis_name_cache[i].udid, udid) == 0) {
+                    slot = i;
+                    break;
+                }
+            }
+            if (slot == IBIS_NAME_CACHE_SIZE) {
+                slot = ibis_name_cache_next++ % IBIS_NAME_CACHE_SIZE;
+            }
+            snprintf(ibis_name_cache[slot].udid, sizeof(ibis_name_cache[slot].udid), "%s", udid);
+            snprintf(ibis_name_cache[slot].name, sizeof(ibis_name_cache[slot].name), "%s", name);
+            ibis_name_cache[slot].fetched_at = ibis_monotonic_secs();
+            ibis_name_cache[slot].used = 1;
+            pthread_mutex_unlock(&ibis_name_cache_mu);
+        }
         free(name);
         return copy;
     }

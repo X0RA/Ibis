@@ -81,7 +81,7 @@ pub fn decode_source_rgba(
             _ => img,
         };
     }
-    let rgba = img.to_rgba8();
+    let rgba = img.into_rgba8();
     let dims = (rgba.width(), rgba.height());
     Ok((rgba, dims, decoded.note))
 }
@@ -117,19 +117,38 @@ pub fn target_dimensions(width: u32, height: u32, config: &PhotoConfig) -> (u32,
     }
 }
 
+thread_local! {
+    static ENCODE_RESIZER: std::cell::RefCell<fast_image_resize::Resizer> =
+        std::cell::RefCell::new(fast_image_resize::Resizer::new());
+}
+
 pub fn resize_rgba(img: &RgbaImage, target_w: u32, target_h: u32) -> Result<RgbaImage, String> {
     if (img.width(), img.height()) == (target_w, target_h) {
         return Ok(img.clone());
     }
-    let src = DynamicImage::ImageRgba8(img.clone());
-    let mut dst = DynamicImage::new_rgba8(target_w, target_h);
+    let src = fast_image_resize::images::ImageRef::new(
+        img.width(),
+        img.height(),
+        img.as_raw(),
+        fast_image_resize::PixelType::U8x4,
+    )
+    .map_err(|e| format!("Resize input failed: {e}"))?;
+    let mut dst = fast_image_resize::images::Image::new(
+        target_w,
+        target_h,
+        fast_image_resize::PixelType::U8x4,
+    );
     let opts = fast_image_resize::ResizeOptions::new().resize_alg(
         fast_image_resize::ResizeAlg::Convolution(fast_image_resize::FilterType::Lanczos3),
     );
-    fast_image_resize::Resizer::new()
-        .resize(&src, &mut dst, &opts)
-        .map_err(|e| format!("Resize failed: {e}"))?;
-    Ok(dst.to_rgba8())
+    ENCODE_RESIZER.with(|resizer| {
+        resizer
+            .borrow_mut()
+            .resize(&src, &mut dst, &opts)
+            .map_err(|e| format!("Resize failed: {e}"))
+    })?;
+    RgbaImage::from_raw(target_w, target_h, dst.into_vec())
+        .ok_or_else(|| "Resize output buffer mismatch".into())
 }
 
 fn has_transparency(img: &RgbaImage) -> bool {
@@ -676,6 +695,77 @@ pub fn decode_encoded_bytes(
         cancel,
     )?;
     Ok(decoded.pixels)
+}
+
+unsafe extern "C" {
+    fn photo_jxl_probe_info(
+        bytes: *const u8,
+        length: usize,
+        out_width: *mut u32,
+        out_height: *mut u32,
+    ) -> i32;
+}
+
+/// Fast header/dimension verification for non-destructive `SaveToFolder` outputs,
+/// avoiding a full-resolution re-decode of AVIF/JXL/PNG/WebP on every converted file
+/// while still validating container integrity and output dimensions.
+pub fn verify_encoded_photo_fast(
+    path: &Path,
+    format: PhotoFormat,
+    expected_dims: Option<(u32, u32)>,
+) -> Result<(), String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("Output file missing: {e}"))?;
+    if meta.len() == 0 {
+        return Err("Output photo is empty (0 bytes)".into());
+    }
+    let dims = match format {
+        PhotoFormat::Jpeg | PhotoFormat::Png | PhotoFormat::Webp => {
+            let reader = image::ImageReader::open(path)
+                .map_err(|e| format!("Output verification failed: {e}"))?
+                .with_guessed_format()
+                .map_err(|e| format!("Output verification failed: {e}"))?;
+            reader
+                .into_dimensions()
+                .map_err(|e| format!("Output verification failed: {e}"))?
+        }
+        PhotoFormat::Avif => {
+            #[cfg(windows)]
+            let _ = crate::runtime::heif()?;
+            let bytes =
+                std::fs::read(path).map_err(|e| format!("Output verification failed: {e}"))?;
+            let ctx = libheif_rs::HeifContext::read_from_bytes(&bytes)
+                .map_err(|e| format!("Output AVIF container invalid: {e}"))?;
+            let handle = ctx
+                .primary_image_handle()
+                .map_err(|e| format!("Output AVIF primary image invalid: {e}"))?;
+            (handle.width(), handle.height())
+        }
+        PhotoFormat::Jxl => {
+            let bytes =
+                std::fs::read(path).map_err(|e| format!("Output verification failed: {e}"))?;
+            let (mut w, mut h) = (0u32, 0u32);
+            let rc = unsafe { photo_jxl_probe_info(bytes.as_ptr(), bytes.len(), &mut w, &mut h) };
+            if rc != 0 {
+                return Err("Output JXL header verification failed".into());
+            }
+            (w, h)
+        }
+    };
+    if dims.0 == 0 || dims.1 == 0 {
+        return Err("Output photo reported zero dimensions".into());
+    }
+    if let Some((ew, eh)) = expected_dims
+        && ew > 0
+        && eh > 0
+        && dims != (ew, eh)
+        && dims != (eh, ew)
+    {
+        return Err(format!(
+            "Output dimensions {}x{} do not match expected {}x{}",
+            dims.0, dims.1, ew, eh
+        ));
+    }
+    Ok(())
 }
 
 /// Post-write verification: reopens and decodes the finished photo *after* metadata

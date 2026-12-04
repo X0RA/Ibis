@@ -162,17 +162,26 @@ pub(super) fn wire_selection(w: &crate::app::AppWindow, ctx: &super::LibraryCtx)
         w.on_toggle_item_selected(move |path, shift| {
             let Some(w) = weak.upgrade() else { return };
             let mut s = s.lock().unwrap();
+            let clicked = std::path::Path::new(path.as_str());
+            if !shift && s.selection.active {
+                // Fast O(1) toggle without cloning all N visible paths or scanning all N rows.
+                if !s.selection.selected.remove(clicked) {
+                    s.selection.selected.insert(clicked.to_path_buf());
+                }
+                s.selection.anchor = Some(clicked.to_path_buf());
+                if s.duplicate_mode {
+                    s.duplicate_last_preset = None;
+                }
+                super::projection::sync_selection_single(&w, &s, clicked);
+                return;
+            }
             let visible: Vec<PathBuf> = s.entries.iter().map(|e| e.path.clone()).collect();
             let focused = usize::try_from(w.get_library_selection())
                 .ok()
                 .and_then(|i| s.entries.get(i))
                 .map(|e| e.path.clone());
-            s.selection.click(
-                &visible,
-                std::path::Path::new(path.as_str()),
-                shift,
-                focused.as_deref(),
-            );
+            s.selection
+                .click(&visible, clicked, shift, focused.as_deref());
             if s.duplicate_mode {
                 s.duplicate_last_preset = None;
             }

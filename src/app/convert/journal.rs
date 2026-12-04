@@ -71,7 +71,7 @@ impl ConvertJournal {
         let tmp = self
             .path
             .with_extension(format!("json.{}.tmp", std::process::id()));
-        if let Ok(bytes) = serde_json::to_vec_pretty(file)
+        if let Ok(bytes) = serde_json::to_vec(file)
             && fs::write(&tmp, bytes).is_ok()
         {
             let _ = fs::rename(tmp, &self.path);
@@ -79,14 +79,16 @@ impl ConvertJournal {
     }
 }
 
-/// Returns the per-process journal path so concurrent Ibis instances never clobber
-/// each other's active conversion recovery records.
+/// Returns the per-process journal path inside a dedicated `journals/` subdirectory
+/// so startup reconciliation never scans thousands of edit records in `data_dir`.
 pub fn process_journal_path(data_dir: &Path) -> PathBuf {
-    data_dir.join(format!("convert-journal-{}.json", std::process::id()))
+    data_dir
+        .join("journals")
+        .join(format!("convert-journal-{}.json", std::process::id()))
 }
 
 /// Called once at startup to recover any interrupted conversion from a previous crash:
-/// - Reconciles both legacy `convert-journal.json` and per-PID `convert-journal-*.json`.
+/// - Reconciles legacy `convert-journal.json` and per-PID `journals/convert-journal-*.json`.
 /// - Completes interrupted `tmp -> target` swaps or rolls back interrupted undo moves.
 /// - Cleans orphaned temp files and ExifTool `_exiftool_tmp` leftovers.
 pub fn reconcile_on_startup() {
@@ -98,13 +100,36 @@ pub fn reconcile_dir(data_dir: &Path) {
     if legacy.is_file() {
         reconcile_in(&legacy);
     }
-    if let Ok(entries) = fs::read_dir(data_dir) {
+    let journals_dir = data_dir.join("journals");
+    if let Ok(entries) = fs::read_dir(&journals_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let s = name.to_string_lossy();
             if s.starts_with("convert-journal-") && s.ends_with(".json") {
                 reconcile_in(&entry.path());
             }
+        }
+    }
+    // Keep checking root-level per-PID journals left by older app versions until every
+    // legacy journal (including any owned by a still-running older process) is reconciled.
+    let marker = journals_dir.join(".legacy-migrated");
+    if !marker.is_file() {
+        let mut any_remaining = false;
+        if let Ok(entries) = fs::read_dir(data_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let s = name.to_string_lossy();
+                if s.starts_with("convert-journal-") && s.ends_with(".json") {
+                    let path = entry.path();
+                    reconcile_in(&path);
+                    if path.is_file() {
+                        any_remaining = true;
+                    }
+                }
+            }
+        }
+        if !any_remaining && fs::create_dir_all(&journals_dir).is_ok() {
+            let _ = fs::write(&marker, b"1");
         }
     }
 }

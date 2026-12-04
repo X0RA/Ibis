@@ -397,6 +397,8 @@ mod tests {
             insert_tag(&mut tags, key, value);
         }
         finish_tags(&mut tags);
+        insert_tag(&mut tags, "Exif.Photo.FNumber", "1/0");
+        assert_eq!(tags["ExifIFD:FNumber"], 2.8);
         let mut value = Value::Object(tags);
         super::super::normalize(&mut value);
         assert_eq!(value["FNumber"], 2.8);
@@ -409,8 +411,6 @@ mod tests {
         assert_eq!(value["CreateDate"], "2024:01:03 12:30:15-03:00");
         assert_eq!(value["GPSLatitude"], "27.704200° N");
         assert_eq!(value["Duration"], 1.5);
-        insert_tag(value.as_object_mut().unwrap(), "Exif.Photo.FNumber", "1/0");
-        assert_eq!(value["ExifIFD:FNumber"], 2.8);
     }
 
     #[test]

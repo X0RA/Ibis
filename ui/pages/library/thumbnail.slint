@@ -27,7 +27,7 @@ export component Thumbnail inherits Rectangle {
         y: 5px;
         width: parent.width - 10px;
         height: self.width;
-        border-radius: 6px;
+        // Rectangular clip uses hardware scissor instead of femtovg offscreen render layers.
         clip: true;
         background: Theme.button;
         Image {

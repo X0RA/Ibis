@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     ops::Range,
     path::PathBuf,
-    sync::{Arc, atomic::AtomicBool, mpsc::Sender},
+    sync::{Arc, atomic::AtomicBool},
 };
 
 pub(super) struct PendingDupTrashConfirm {
@@ -20,15 +20,18 @@ pub(super) struct State {
     pub(super) metadata_busy: bool,
     pub(super) metadata_epoch: u64,
     pub(super) metadata_writes: HashMap<PathBuf, (u64, i32)>,
+    pub(super) edit_epoch: u64,
+    pub(super) edited_paths: HashMap<PathBuf, u64>,
     pub(super) entries: Vec<ImageEntry>,
     pub(super) all: Vec<ImageEntry>,
+    pub(super) entry_index: HashMap<PathBuf, usize>,
     pub(super) edits: HashMap<PathBuf, catalog::Edit>,
     pub(super) pairs: HashMap<PathBuf, PathBuf>,
     pub(super) positions: HashMap<PathBuf, usize>,
     pub(super) thumbs: HashMap<PathBuf, PathBuf>,
     pub(super) wanted: HashSet<PathBuf>,
     pub(super) failed_thumbs: HashSet<PathBuf>,
-    pub(super) thumb_requests: Option<Sender<(u64, Vec<ImageEntry>)>>,
+    pub(super) thumb_requests: Option<Arc<super::library::thumbnails::RequestQueue>>,
     pub(super) bands: Vec<(usize, usize, f32, f32)>,
     pub(super) date_offsets: Vec<f32>,
     pub(super) visible_bands: Option<Range<usize>>,
@@ -49,6 +52,12 @@ pub(super) struct State {
     pub(super) scan_filter: media::ScanFilter,
     pub(super) scan_id: u64,
     pub(super) scanning: bool,
+    pub(super) scan_cancel: Option<Arc<AtomicBool>>,
+    pub(super) incremental_gen: u64,
+    pub(super) refresh_in_flight: bool,
+    pub(super) model_revision: u64,
+    pub(super) requested_revision: u64,
+    pub(super) library_dirty: bool,
 
     pub(super) selected: Option<usize>,
     pub(super) sort_column: sorting::Column,
@@ -98,6 +107,14 @@ pub fn sort_entries(s: &mut State, column: sorting::Column, descending: bool) {
     }
 }
 
+pub(crate) fn rebuild_entry_index(s: &mut State) {
+    s.entry_index.clear();
+    s.entry_index.reserve(s.all.len());
+    for (idx, entry) in s.all.iter().enumerate() {
+        s.entry_index.insert(entry.path.clone(), idx);
+    }
+}
+
 pub(crate) fn resolve_entry_by_path<'a>(s: &'a State, raw_path: &str) -> Option<&'a ImageEntry> {
     if raw_path.is_empty() {
         return None;
@@ -105,6 +122,12 @@ pub(crate) fn resolve_entry_by_path<'a>(s: &'a State, raw_path: &str) -> Option<
     let path = std::path::Path::new(raw_path);
     if let Some(&idx) = s.positions.get(path)
         && let Some(entry) = s.entries.get(idx)
+        && entry.path == path
+    {
+        return Some(entry);
+    }
+    if let Some(&idx) = s.entry_index.get(path)
+        && let Some(entry) = s.all.get(idx)
         && entry.path == path
     {
         return Some(entry);
@@ -125,9 +148,11 @@ pub(crate) fn remove_paths_from_state(s: &mut State, paths: &[PathBuf]) -> bool 
     for path in paths {
         s.edits.remove(path);
         s.thumbs.remove(path);
+        super::library::projection::thumb_cache_remove(path);
         s.failed_thumbs.remove(path);
         s.wanted.remove(path);
         s.metadata_writes.remove(path);
+        s.edited_paths.remove(path);
         s.selection.selected.remove(path);
         if s.selection.anchor.as_ref() == Some(path) {
             s.selection.anchor = None;
@@ -148,6 +173,7 @@ pub(crate) fn remove_paths_from_state(s: &mut State, paths: &[PathBuf]) -> bool 
     // Keep `pre_dup_selection_paths` intact across Trash so Trash -> Undo -> Exit still
     // restores the original selection; exit filters against current `s.all`.
     if changed {
+        rebuild_entry_index(s);
         s.pairs = catalog::pairs(&s.all);
     }
     changed
@@ -179,6 +205,7 @@ pub(crate) fn restore_entries_in_state(
         }
         s.failed_thumbs.remove(&path);
     }
+    rebuild_entry_index(s);
     s.pairs = catalog::pairs(&s.all);
     if s.duplicate_mode {
         let refreshed = {
@@ -213,8 +240,11 @@ pub(crate) fn apply_moved_paths_in_state(
     current_folder: &std::path::Path,
     moved: &[(PathBuf, PathBuf)],
 ) -> bool {
+    if moved.is_empty() {
+        return false;
+    }
+    let mut kept_moves: HashMap<PathBuf, PathBuf> = HashMap::new();
     let mut removed = Vec::new();
-    let mut changed = false;
     for (source, target) in moved {
         let keep = !current_folder.as_os_str().is_empty()
             && if s.recursive {
@@ -223,64 +253,120 @@ pub(crate) fn apply_moved_paths_in_state(
                 target.parent() == Some(current_folder)
             };
         if keep {
-            if let Some(entry) = s.all.iter_mut().find(|e| e.path == *source) {
-                entry.path = target.clone();
-                if let Some(edit) = s.edits.remove(source) {
-                    s.edits.insert(target.clone(), edit);
-                }
-                if let Some(thumb) = s.thumbs.remove(source) {
-                    s.thumbs.insert(target.clone(), thumb);
-                }
-                if s.failed_thumbs.remove(source) {
-                    s.failed_thumbs.insert(target.clone());
-                }
-                if s.wanted.remove(source) {
-                    s.wanted.insert(target.clone());
-                }
-                if let Some(write) = s.metadata_writes.remove(source) {
-                    s.metadata_writes.insert(target.clone(), write);
-                }
-                if s.active.as_ref() == Some(source) {
-                    s.active = Some(target.clone());
-                }
-                if s.selection.selected.remove(source) {
-                    s.selection.selected.insert(target.clone());
-                }
-                if s.selection.anchor.as_ref() == Some(source) {
-                    s.selection.anchor = Some(target.clone());
-                }
-                if let Some(ref mut report) = s.duplicate_report {
-                    report.rename_path(source, target);
-                }
-                if let Some(ref mut index) = s.duplicate_similar_index {
-                    index.rename_path(source, target);
-                }
-                if let Some(ref mut scope_paths) = s.duplicate_frozen_selection {
-                    for p in scope_paths {
-                        if p == source {
-                            *p = target.clone();
-                        }
-                    }
-                }
-                if let Some(ref mut scope_paths) = s.duplicate_frozen_filtered {
-                    for p in scope_paths {
-                        if p == source {
-                            *p = target.clone();
-                        }
-                    }
-                }
-                if s.pre_dup_selection_paths.remove(source) {
-                    s.pre_dup_selection_paths.insert(target.clone());
-                }
-                changed = true;
-            }
+            kept_moves.insert(source.clone(), target.clone());
         } else {
             removed.push(source.clone());
         }
     }
-    if remove_paths_from_state(s, &removed) {
-        changed = true;
-    } else if changed {
+    // Remove out-of-library moves FIRST against original paths so a chained move
+    // (B -> outside library, A -> B) removes old B without deleting incoming A -> B.
+    let mut changed = remove_paths_from_state(s, &removed);
+    if !kept_moves.is_empty() {
+        let mut applied_moves: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut applied_map: HashMap<PathBuf, PathBuf> = HashMap::new();
+        for entry in &mut s.all {
+            if let Some(target) = kept_moves.get(&entry.path) {
+                let source = std::mem::replace(&mut entry.path, target.clone());
+                applied_map.insert(source.clone(), target.clone());
+                applied_moves.push((source, target.clone()));
+                changed = true;
+            }
+        }
+        // Two-phase extract then insert so chained/swapped moves (B->C, A->B) never clobber state.
+        let moved_edits: Vec<_> = applied_moves
+            .iter()
+            .filter_map(|(src, dst)| s.edits.remove(src).map(|v| (dst.clone(), v)))
+            .collect();
+        for (dst, v) in moved_edits {
+            s.edits.insert(dst, v);
+        }
+        let moved_thumbs: Vec<_> = applied_moves
+            .iter()
+            .filter_map(|(src, dst)| s.thumbs.remove(src).map(|v| (dst.clone(), v)))
+            .collect();
+        for (dst, v) in moved_thumbs {
+            s.thumbs.insert(dst, v);
+        }
+        super::library::projection::thumb_cache_rename_batch(&applied_moves);
+        let moved_failed: Vec<_> = applied_moves
+            .iter()
+            .filter(|(src, _)| s.failed_thumbs.remove(src))
+            .map(|(_, dst)| dst.clone())
+            .collect();
+        for dst in moved_failed {
+            s.failed_thumbs.insert(dst);
+        }
+        let moved_wanted: Vec<_> = applied_moves
+            .iter()
+            .filter(|(src, _)| s.wanted.remove(src))
+            .map(|(_, dst)| dst.clone())
+            .collect();
+        for dst in moved_wanted {
+            s.wanted.insert(dst);
+        }
+        let moved_writes: Vec<_> = applied_moves
+            .iter()
+            .filter_map(|(src, dst)| s.metadata_writes.remove(src).map(|v| (dst.clone(), v)))
+            .collect();
+        for (dst, v) in moved_writes {
+            s.metadata_writes.insert(dst, v);
+        }
+        let moved_edited: Vec<_> = applied_moves
+            .iter()
+            .filter_map(|(src, dst)| s.edited_paths.remove(src).map(|v| (dst.clone(), v)))
+            .collect();
+        for (dst, v) in moved_edited {
+            s.edited_paths.insert(dst, v);
+        }
+        if let Some(active) = s.active.as_ref()
+            && let Some(target) = applied_map.get(active)
+        {
+            s.active = Some(target.clone());
+        }
+        let moved_selected: Vec<_> = applied_moves
+            .iter()
+            .filter(|(src, _)| s.selection.selected.remove(src))
+            .map(|(_, dst)| dst.clone())
+            .collect();
+        for dst in moved_selected {
+            s.selection.selected.insert(dst);
+        }
+        if let Some(anchor) = s.selection.anchor.as_ref()
+            && let Some(target) = applied_map.get(anchor)
+        {
+            s.selection.anchor = Some(target.clone());
+        }
+        let moved_pre_dup: Vec<_> = applied_moves
+            .iter()
+            .filter(|(src, _)| s.pre_dup_selection_paths.remove(src))
+            .map(|(_, dst)| dst.clone())
+            .collect();
+        for dst in moved_pre_dup {
+            s.pre_dup_selection_paths.insert(dst);
+        }
+        if let Some(ref mut report) = s.duplicate_report {
+            report.rename_paths(&applied_map);
+        }
+        if let Some(ref mut index) = s.duplicate_similar_index {
+            index.rename_paths(&applied_map);
+        }
+        if let Some(ref mut scope_paths) = s.duplicate_frozen_selection {
+            for p in scope_paths {
+                if let Some(target) = applied_map.get(p) {
+                    *p = target.clone();
+                }
+            }
+        }
+        if let Some(ref mut scope_paths) = s.duplicate_frozen_filtered {
+            for p in scope_paths {
+                if let Some(target) = applied_map.get(p) {
+                    *p = target.clone();
+                }
+            }
+        }
+    }
+    if changed {
+        rebuild_entry_index(s);
         s.pairs = catalog::pairs(&s.all);
     }
     changed
@@ -297,8 +383,10 @@ mod tests {
             orientation: 1,
             video: false,
             date,
-            metadata: serde_json::json!({}),
+            metadata: Arc::new(serde_json::json!({})),
             source: "EXIF",
+            file_size: None,
+            mtime_ns: None,
         }
     }
 

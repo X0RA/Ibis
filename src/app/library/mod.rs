@@ -1,4 +1,5 @@
 pub mod actions;
+pub mod catalog_db;
 pub mod entry;
 pub mod filter;
 pub mod projection;

@@ -1595,6 +1595,7 @@ fn apply_batch_summary(
             if let Some(cached_png) = s.thumbs.remove(p) {
                 let _ = std::fs::remove_file(cached_png);
             }
+            crate::app::library::projection::thumb_cache_remove(p);
             s.failed_thumbs.remove(p);
         }
         remove_paths_from_state(&mut s, &to_remove);
@@ -1636,6 +1637,7 @@ fn apply_batch_summary(
                     if let Some(cached_png) = s.thumbs.remove(&entry.path) {
                         let _ = std::fs::remove_file(cached_png);
                     }
+                    crate::app::library::projection::thumb_cache_remove(&entry.path);
                     s.failed_thumbs.remove(&entry.path);
                     dedup.push(entry.path.clone());
                 }
@@ -1653,6 +1655,7 @@ fn apply_batch_summary(
                     s.edits.insert(entry.path.clone(), edit);
                     s.all.push(entry);
                 }
+                crate::app::state::rebuild_entry_index(&mut s);
                 s.pairs = crate::app::library::catalog::pairs(&s.all);
                 refresh_filter_options(&w, &mut s);
                 project_with_selection(&w, &mut s, None, None);

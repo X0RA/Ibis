@@ -78,6 +78,8 @@ impl Player {
             let mut id = 0;
             let mut expected = None;
             let mut playing = None;
+            let mut last_pos_sent: Option<(f64, std::time::Instant)> = None;
+            let mut pending_pos: Option<f64> = None;
             loop {
                 while let Ok((next, command)) = rx.try_recv() {
                     if matches!(command, Command::Shutdown) {
@@ -94,6 +96,8 @@ impl Player {
                             let _ = events.unobserve_property(id);
                             id = next;
                             expected = None;
+                            last_pos_sent = None;
+                            pending_pos = None;
                             // Discard pending old observations before registering this generation.
                             unsafe {
                                 while (*sys::mpv_wait_event(events.ctx.as_ptr(), 0.0)).event_id != 0
@@ -121,6 +125,8 @@ impl Player {
                         }
                         Command::Stop(done) => {
                             expected = None;
+                            last_pos_sent = None;
+                            pending_pos = None;
                             let _ = events.unobserve_property(id);
                             id = next;
                             let res = core.command("stop", &[]);
@@ -130,6 +136,7 @@ impl Player {
                             res
                         }
                         Command::Pause(paused) => {
+                            last_pos_sent = None;
                             if !paused && core.get_property::<bool>("eof-reached").unwrap_or(false)
                             {
                                 let _ = core.command("seek", &["0", "absolute+exact"]);
@@ -137,9 +144,13 @@ impl Player {
                             core.set_property("pause", paused)
                         }
                         Command::Seek(seconds) => {
+                            last_pos_sent = None;
+                            pending_pos = None;
                             core.command("seek", &[&seconds.to_string(), "absolute+exact"])
                         }
                         Command::FrameStep(forward) => {
+                            last_pos_sent = None;
+                            pending_pos = None;
                             if core.get_property::<bool>("pause").unwrap_or(false) {
                                 core.command(
                                     if forward {
@@ -207,7 +218,25 @@ impl Player {
                                     let name = CStr::from_ptr(property.name).to_bytes();
                                     match (name, property.format) {
                                         (b"time-pos", sys::mpv_format_MPV_FORMAT_DOUBLE) => {
-                                            Some(Update::Position(*property.data.cast::<f64>()))
+                                            let pos = *property.data.cast::<f64>();
+                                            let now = std::time::Instant::now();
+                                            let should_emit = match last_pos_sent {
+                                                None => true,
+                                                Some((prev, at)) => {
+                                                    pos < prev
+                                                        || (pos - prev).abs() >= 0.1
+                                                        || at.elapsed()
+                                                            >= std::time::Duration::from_millis(100)
+                                                }
+                                            };
+                                            if should_emit {
+                                                last_pos_sent = Some((pos, now));
+                                                pending_pos = None;
+                                                Some(Update::Position(pos))
+                                            } else {
+                                                pending_pos = Some(pos);
+                                                None
+                                            }
                                         }
                                         (b"duration", sys::mpv_format_MPV_FORMAT_DOUBLE) => {
                                             Some(Update::Duration(*property.data.cast::<f64>()))
@@ -216,13 +245,37 @@ impl Player {
                                             Some(Update::Volume(*property.data.cast::<f64>()))
                                         }
                                         (b"pause", sys::mpv_format_MPV_FORMAT_FLAG) => {
-                                            Some(Update::Pause(*property.data.cast::<i32>() != 0))
+                                            let paused = *property.data.cast::<i32>() != 0;
+                                            if paused {
+                                                last_pos_sent = None;
+                                                if let Some(pos) = pending_pos.take() {
+                                                    publish(
+                                                        &weak,
+                                                        &gen_worker,
+                                                        id,
+                                                        Update::Position(pos),
+                                                    );
+                                                }
+                                            }
+                                            Some(Update::Pause(paused))
                                         }
                                         (b"mute", sys::mpv_format_MPV_FORMAT_FLAG) => {
                                             Some(Update::Mute(*property.data.cast::<i32>() != 0))
                                         }
                                         (b"eof-reached", sys::mpv_format_MPV_FORMAT_FLAG) => {
-                                            Some(Update::Ended(*property.data.cast::<i32>() != 0))
+                                            let ended = *property.data.cast::<i32>() != 0;
+                                            if ended {
+                                                last_pos_sent = None;
+                                                if let Some(pos) = pending_pos.take() {
+                                                    publish(
+                                                        &weak,
+                                                        &gen_worker,
+                                                        id,
+                                                        Update::Position(pos),
+                                                    );
+                                                }
+                                            }
+                                            Some(Update::Ended(ended))
                                         }
                                         _ => None,
                                     }

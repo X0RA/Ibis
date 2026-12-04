@@ -397,19 +397,23 @@ fn resize_gray_to_32(gray: GrayImage) -> Result<GrayImage, String> {
     if gray.width() == 32 && gray.height() == 32 {
         return Ok(gray);
     }
+    thread_local! {
+        static PHASH_RESIZER: std::cell::RefCell<fast_image_resize::Resizer> =
+            std::cell::RefCell::new(fast_image_resize::Resizer::new());
+    }
     let src = DynamicImage::ImageLuma8(gray);
     let mut dst = DynamicImage::new_luma8(32, 32);
     let options = fast_image_resize::ResizeOptions::new().resize_alg(
         fast_image_resize::ResizeAlg::Convolution(fast_image_resize::FilterType::Box),
     );
-    fast_image_resize::Resizer::new()
-        .resize(&src, &mut dst, &options)
+    PHASH_RESIZER
+        .with(|r| r.borrow_mut().resize(&src, &mut dst, &options))
         .map_err(|e| e.to_string())?;
     Ok(dst.into_luma8())
 }
 
-/// Compute a photo signature, reusing an existing 256px cached thumbnail (read-only)
-/// when available and falling back to `decoder::decode(edge: 256, full: false)`.
+/// Compute a photo signature, reusing an existing 256px cached thumbnail when available
+/// and sharing newly decoded 256px thumbnails into the disk cache atomically.
 pub fn hash_photo(
     e: &ImageEntry,
     meta: &fs::Metadata,
@@ -418,13 +422,12 @@ pub fn hash_photo(
     cancel.check()?;
     let catalog_dims = display_dimensions_with_video_rotation(e);
 
-    // Read-only lookup into the thumbnail cache (never write thumbnails from hashing workers).
-    let thumb_path = thumbnails::thumbnail_cache_path(e, meta);
-    if let Ok(bytes) = fs::read(&thumb_path)
+    if let Some(thumb_path) = thumbnails::existing_thumbnail_cache_path(e, meta)
+        && let Ok(bytes) = fs::read(&thumb_path)
         && let Ok(img) = image::load_from_memory(&bytes)
     {
         cancel.check()?;
-        let rgba = img.to_rgba8();
+        let rgba = img.into_rgba8();
         let sig = phash_from_rgba(&rgba)?;
         let dims = catalog_dims.or_else(|| {
             let (tw, th) = (rgba.width(), rgba.height());
@@ -451,6 +454,7 @@ pub fn hash_photo(
         cancel,
     )?;
     cancel.check()?;
+    let _ = thumbnails::write_cached_rgba(e, meta, &decoded.pixels);
     let sig = phash_from_rgba(&decoded.pixels)?;
     let dims = catalog_dims.or_else(|| {
         let (ow, oh) = decoded.original;
@@ -682,10 +686,21 @@ pub struct PhashCache {
     path: std::path::PathBuf,
     entries: HashMap<String, CachedRecord>,
     dirty: bool,
+    use_sqlite: bool,
+    pending_sqlite: Vec<(String, String)>,
 }
 
 impl PhashCache {
     pub fn load_default() -> Self {
+        if crate::app::library::catalog_db::is_available() {
+            return Self {
+                path: crate::paths::cache_dir().join("phash-cache-v1.json"),
+                entries: HashMap::new(),
+                dirty: false,
+                use_sqlite: true,
+                pending_sqlite: Vec::new(),
+            };
+        }
         Self::load(crate::paths::cache_dir().join("phash-cache-v1.json"))
     }
 
@@ -700,6 +715,8 @@ impl PhashCache {
             path,
             entries,
             dirty: false,
+            use_sqlite: false,
+            pending_sqlite: Vec::new(),
         }
     }
 
@@ -723,13 +740,49 @@ impl PhashCache {
         format!("{:x}", h.finalize())
     }
 
+    /// Pre-loads a batch of cache keys from SQLite into memory in one chunked WAL query
+    /// so `get()` hits RAM directly instead of issuing one SQLite query per candidate.
+    pub fn preload(&mut self, keys: &[String]) {
+        if !self.use_sqlite || keys.is_empty() {
+            return;
+        }
+        let missing: Vec<(String, u64, i128, bool)> = keys
+            .iter()
+            .filter(|k| !self.entries.contains_key(k.as_str()))
+            .map(|k| (k.clone(), CACHE_VERSION as u64, 0, false))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let loaded = crate::app::library::catalog_db::phash_load_batch(&missing);
+        let now = now_unix_secs();
+        for (key, payload) in loaded {
+            if let Ok(sig) = serde_json::from_str::<ComputedSignature>(&payload) {
+                self.entries.insert(
+                    key,
+                    CachedRecord {
+                        sig,
+                        last_seen: now,
+                    },
+                );
+            }
+        }
+    }
+
     pub fn get(&mut self, key: &str) -> Option<ComputedSignature> {
-        let rec = self.entries.get_mut(key)?;
-        rec.last_seen = now_unix_secs();
-        Some(rec.sig)
+        if let Some(rec) = self.entries.get_mut(key) {
+            rec.last_seen = now_unix_secs();
+            return Some(rec.sig);
+        }
+        None
     }
 
     pub fn insert(&mut self, key: String, sig: ComputedSignature) {
+        if self.use_sqlite
+            && let Ok(payload) = serde_json::to_string(&sig)
+        {
+            self.pending_sqlite.push((key.clone(), payload));
+        }
         self.entries.insert(
             key,
             CachedRecord {
@@ -742,6 +795,18 @@ impl PhashCache {
 
     pub fn save_if_dirty(&mut self) {
         if !self.dirty {
+            return;
+        }
+        if self.use_sqlite {
+            if !self.pending_sqlite.is_empty() {
+                let batch: Vec<(String, u64, i128, bool, String)> = self
+                    .pending_sqlite
+                    .drain(..)
+                    .map(|(k, payload)| (k, CACHE_VERSION as u64, 0, false, payload))
+                    .collect();
+                crate::app::library::catalog_db::phash_upsert_batch(&batch);
+            }
+            self.dirty = false;
             return;
         }
         if self.entries.len() > MAX_CACHE_ENTRIES {
@@ -901,12 +966,14 @@ mod tests {
             orientation: 1,
             video: true,
             date: None,
-            metadata: serde_json::json!({
+            metadata: std::sync::Arc::new(serde_json::json!({
                 "ImageWidth": 1920,
                 "ImageHeight": 1080,
                 "Rotation": 90
-            }),
+            })),
             source: "EXIF",
+            file_size: None,
+            mtime_ns: None,
         };
         assert_eq!(
             display_dimensions_with_video_rotation(&rotated_video),
@@ -1015,8 +1082,10 @@ mod tests {
             orientation: 1,
             video: true,
             date: None,
-            metadata: serde_json::json!({}),
+            metadata: std::sync::Arc::new(serde_json::json!({})),
             source: "EXIF",
+            file_size: None,
+            mtime_ns: None,
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let computed = hash_video(&entry, None, &cancel).expect("sample.mp4 should hash");

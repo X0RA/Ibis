@@ -292,6 +292,16 @@ pub fn list_media(
                     if name.starts_with('.') {
                         continue;
                     }
+                    // Skip known non-media sidecar files before making an AFC USB stat RPC.
+                    if let Some(ext) = Path::new(&name).extension().and_then(|e| e.to_str()) {
+                        let lower = ext.to_ascii_lowercase();
+                        if matches!(
+                            lower.as_str(),
+                            "aae" | "plist" | "thm" | "xmp" | "json" | "txt" | "db" | "sqlite"
+                        ) {
+                            continue;
+                        }
+                    }
                     let full_path = format!("{folder}/{name}");
                     let st = match session.stat(&full_path) {
                         Ok(StatOutcome::Found(st)) => st,

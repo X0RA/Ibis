@@ -392,20 +392,12 @@ pub(crate) fn wire(
             s.settings_load_error = false;
             w.set_write_metadata(enabled);
             w.set_settings_status("Saved".into());
-            s.edits = s
-                .all
+            let added: std::collections::HashMap<_, _> = s
+                .edits
                 .iter()
-                .map(|e| {
-                    (
-                        e.path.clone(),
-                        Edit::load(
-                            e,
-                            enabled,
-                            s.edits.get(&e.path).and_then(|edit| edit.added_at),
-                        ),
-                    )
-                })
+                .map(|(p, edit)| (p.clone(), edit.added_at))
                 .collect();
+            s.edits = Edit::load_batch(&s.all, enabled, &added);
             library::project(&w, &mut s);
             if let Some(entry) = s
                 .active

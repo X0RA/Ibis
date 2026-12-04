@@ -13,7 +13,6 @@ use std::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::SystemTime,
 };
 
 const CACHE_BYTES: usize = 256 * 1024 * 1024;
@@ -51,17 +50,18 @@ struct Job {
 #[derive(Clone, PartialEq, Eq)]
 struct Key {
     path: PathBuf,
-    modified: Option<SystemTime>,
+    mtime_ns: Option<i128>,
     size: u64,
     full: bool,
     edge: u32,
 }
 impl Key {
+    /// Checks live file metadata so externally modified files never serve stale cached frames.
     fn new(entry: &ImageEntry, full: bool, edge: u32) -> Self {
         let meta = std::fs::metadata(&entry.path).ok();
         Self {
             path: entry.path.clone(),
-            modified: meta.as_ref().and_then(|m| m.modified().ok()),
+            mtime_ns: meta.as_ref().and_then(crate::media::mtime_nanos),
             size: meta.map_or(0, |m| m.len()),
             full,
             edge: if full { 0 } else { edge },
@@ -537,6 +537,8 @@ mod tests {
             orientation: 1,
             date: None,
             source: "Unknown",
+            file_size: None,
+            mtime_ns: None,
         }
     }
     fn frame() -> Arc<Frame> {
@@ -721,6 +723,8 @@ mod tests {
             orientation: 1,
             date: None,
             source: "Unknown",
+            file_size: None,
+            mtime_ns: None,
         };
         let key = Key::new(&entry, false, 100);
         let mut cache = Cache::default();

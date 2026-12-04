@@ -238,33 +238,7 @@ pub(super) fn wire_actions(w: &AppWindow, ctx: &LibraryCtx) {
                     return;
                 }
                 if action == "copy-image" {
-                    let result = (|| -> Result<(), String> {
-                        let mut cb = clipboard.borrow_mut();
-                        if cb.is_none() {
-                            *cb = Some(arboard::Clipboard::new().map_err(|e| e.to_string())?);
-                        }
-                        let cb = cb.as_mut().unwrap();
-                        let pixels = w.get_photo().to_rgba8().ok_or("Image is still loading")?;
-                        let im = image::RgbaImage::from_raw(
-                            pixels.width(),
-                            pixels.height(),
-                            pixels.as_bytes().to_vec(),
-                        )
-                        .ok_or("Invalid image")?;
-                        let im = match w.get_rotation() {
-                            1 => image::imageops::rotate90(&im),
-                            2 => image::imageops::rotate180(&im),
-                            3 => image::imageops::rotate270(&im),
-                            _ => im,
-                        };
-                        cb.set_image(arboard::ImageData {
-                            width: im.width() as usize,
-                            height: im.height() as usize,
-                            bytes: std::borrow::Cow::Owned(im.into_raw()),
-                        })
-                        .map_err(|e| e.to_string())
-                    })();
-                    notice(&w, result.map(|_| "Copied image".to_string()));
+                    copy_image_to_clipboard_async(&w, &clipboard, w.get_rotation());
                     w.invoke_focus_viewer();
                 }
                 return;
@@ -337,47 +311,12 @@ pub(super) fn wire_actions(w: &AppWindow, ctx: &LibraryCtx) {
             }
             if action == "copy-path" || action == "copy-image" {
                 let Some(entry) = entry else { return };
-                let result = if action == "copy-path" {
-                    copy_text_to_clipboard(&clipboard, &entry.path.to_string_lossy())
+                if action == "copy-path" {
+                    let result = copy_text_to_clipboard(&clipboard, &entry.path.to_string_lossy());
+                    notice(&w, result.map(|_| "Copied path".to_string()));
                 } else {
-                    (|| -> Result<(), String> {
-                        let mut cb = clipboard.borrow_mut();
-                        if cb.is_none() {
-                            *cb = Some(arboard::Clipboard::new().map_err(|e| e.to_string())?);
-                        }
-                        let cb = cb.as_mut().unwrap();
-                        let pixels = w.get_photo().to_rgba8().ok_or("Image is still loading")?;
-                        let im = image::RgbaImage::from_raw(
-                            pixels.width(),
-                            pixels.height(),
-                            pixels.as_bytes().to_vec(),
-                        )
-                        .ok_or("Invalid image")?;
-                        let im = match w.get_rotation() {
-                            1 => image::imageops::rotate90(&im),
-                            2 => image::imageops::rotate180(&im),
-                            3 => image::imageops::rotate270(&im),
-                            _ => im,
-                        };
-                        cb.set_image(arboard::ImageData {
-                            width: im.width() as usize,
-                            height: im.height() as usize,
-                            bytes: std::borrow::Cow::Owned(im.into_raw()),
-                        })
-                        .map_err(|e| e.to_string())
-                    })()
-                };
-                notice(
-                    &w,
-                    result.map(|_| {
-                        if action == "copy-path" {
-                            "Copied path"
-                        } else {
-                            "Copied image"
-                        }
-                        .to_string()
-                    }),
-                );
+                    copy_image_to_clipboard_async(&w, &clipboard, w.get_rotation());
+                }
                 if w.get_viewer_open() {
                     w.invoke_focus_viewer();
                 } else {
@@ -458,6 +397,7 @@ pub(super) fn wire_actions(w: &AppWindow, ctx: &LibraryCtx) {
                                 if let Some(png) = s.thumbs.remove(p) {
                                     let _ = std::fs::remove_file(png);
                                 }
+                                super::projection::thumb_cache_remove(p);
                             }
                             remove_paths_from_state(&mut s, &res.removed_targets);
                             let restored_in_folder: Vec<_> = res
@@ -774,24 +714,45 @@ fn edit(
             w.set_edit_busy(false);
             match result {
                 Ok(()) => {
+                    super::catalog_db::invalidate_scan_cache(&path);
+                    let live_meta = std::fs::metadata(&path).ok();
+                    let live_size = live_meta.as_ref().map(|m| m.len());
+                    let live_mtime = live_meta.as_ref().and_then(crate::media::mtime_nanos);
                     s.metadata_epoch += 1;
                     let epoch = s.metadata_epoch;
                     s.metadata_writes.insert(path.clone(), (epoch, value));
                     for entry in &mut s.all {
                         if entry.path == path {
-                            entry.metadata["Rating"] = serde_json::json!(value);
-                            entry.metadata["XMP-xmp:Rating"] = serde_json::json!(value);
+                            let meta = Arc::make_mut(&mut entry.metadata);
+                            meta["Rating"] = serde_json::json!(value);
+                            meta["XMP-xmp:Rating"] = serde_json::json!(value);
+                            if live_size.is_some() {
+                                entry.file_size = live_size;
+                            }
+                            if live_mtime.is_some() {
+                                entry.mtime_ns = live_mtime;
+                            }
                         }
                     }
                     for entry in &mut s.entries {
                         if entry.path == path {
-                            entry.metadata["Rating"] = serde_json::json!(value);
-                            entry.metadata["XMP-xmp:Rating"] = serde_json::json!(value);
+                            let meta = Arc::make_mut(&mut entry.metadata);
+                            meta["Rating"] = serde_json::json!(value);
+                            meta["XMP-xmp:Rating"] = serde_json::json!(value);
+                            if live_size.is_some() {
+                                entry.file_size = live_size;
+                            }
+                            if live_mtime.is_some() {
+                                entry.mtime_ns = live_mtime;
+                            }
                         }
                     }
                     if s.all.iter().any(|e| e.path == path) {
                         let prev_index = s.positions.get(&path).copied();
                         s.edits.insert(path.clone(), edited.clone());
+                        if w.get_viewer_open() && rating_or_cull_affects_view(&s) {
+                            s.library_dirty = true;
+                        }
                         if !w.get_viewer_open() && rating_or_cull_affects_view(&s) {
                             project_with_selection(&w, &mut s, Some(path.clone()), prev_index);
                         } else {
@@ -826,7 +787,13 @@ fn edit(
             }
         }
         let prev_index = s.positions.get(&path).copied();
+        s.edit_epoch += 1;
+        let epoch = s.edit_epoch;
+        s.edited_paths.insert(path.clone(), epoch);
         s.edits.insert(path.clone(), edited);
+        if w.get_viewer_open() && metadata_change && rating_or_cull_affects_view(&s) {
+            s.library_dirty = true;
+        }
         if !w.get_viewer_open() && metadata_change && rating_or_cull_affects_view(&s) {
             project_with_selection(w, &mut s, Some(path), prev_index);
         } else {
@@ -865,6 +832,76 @@ fn copy_text_to_clipboard(
         .unwrap()
         .set_text(text)
         .map_err(|e| e.to_string())
+}
+
+fn copy_image_to_clipboard_async(
+    w: &AppWindow,
+    clipboard: &Rc<RefCell<Option<arboard::Clipboard>>>,
+    rotation: i32,
+) {
+    let Some(pixels) = w.get_photo().to_rgba8() else {
+        notice(w, Err("Image is still loading".into()));
+        return;
+    };
+    let width = pixels.width();
+    let height = pixels.height();
+    let raw = pixels.as_bytes().to_vec();
+    if rotation.rem_euclid(4) == 0 {
+        let result = (|| -> Result<(), String> {
+            let mut cb = clipboard.borrow_mut();
+            if cb.is_none() {
+                *cb = Some(arboard::Clipboard::new().map_err(|e| e.to_string())?);
+            }
+            cb.as_mut()
+                .unwrap()
+                .set_image(arboard::ImageData {
+                    width: width as usize,
+                    height: height as usize,
+                    bytes: std::borrow::Cow::Owned(raw),
+                })
+                .map_err(|e| e.to_string())
+        })();
+        notice(w, result.map(|_| "Copied image".to_string()));
+        return;
+    }
+    let weak = w.as_weak();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let res = image::RgbaImage::from_raw(width, height, raw)
+            .ok_or_else(|| "Invalid image".to_string())
+            .map(|im| {
+                let rotated = match rotation.rem_euclid(4) {
+                    1 => image::imageops::rotate90(&im),
+                    2 => image::imageops::rotate180(&im),
+                    3 => image::imageops::rotate270(&im),
+                    _ => im,
+                };
+                (
+                    rotated.width() as usize,
+                    rotated.height() as usize,
+                    rotated.into_raw(),
+                )
+            });
+        let _ = tx.send(res);
+    });
+    let clipboard = clipboard.clone();
+    crate::app::poll_channel_25ms(weak, rx, move |w, res| {
+        let out = res.and_then(|(w_px, h_px, bytes)| {
+            let mut cb = clipboard.borrow_mut();
+            if cb.is_none() {
+                *cb = Some(arboard::Clipboard::new().map_err(|e| e.to_string())?);
+            }
+            cb.as_mut()
+                .unwrap()
+                .set_image(arboard::ImageData {
+                    width: w_px,
+                    height: h_px,
+                    bytes: std::borrow::Cow::Owned(bytes),
+                })
+                .map_err(|e| e.to_string())
+        });
+        notice(&w, out.map(|_| "Copied image".to_string()));
+    });
 }
 
 fn next_viewer_index_after_trash(
@@ -1089,33 +1126,57 @@ fn trash_entries_inner(
         let mut trashed = Vec::new();
         let mut vanished = Vec::new();
         let mut errors = Vec::new();
-        for (entry, edit) in items_with_edits {
-            let mut result = file_actions::trash_file(&entry.path);
-            if retry_open_handles && result.is_err() && entry.path.exists() {
-                // Allow any cancelled photo/video worker a brief window to close its file handle.
-                for _ in 0..3 {
-                    std::thread::sleep(Duration::from_millis(50));
-                    if !entry.path.exists() {
-                        break;
-                    }
-                    result = file_actions::trash_file(&entry.path);
-                    if result.is_ok() {
-                        break;
+        if !retry_open_handles && items_with_edits.len() > 1 {
+            let paths: Vec<PathBuf> = items_with_edits
+                .iter()
+                .map(|(entry, _)| entry.path.clone())
+                .collect();
+            let results = file_actions::trash_files(&paths);
+            for ((entry, edit), (_, result)) in items_with_edits.into_iter().zip(results) {
+                match result {
+                    Ok(items) => trashed.push(TrashUndoEntry {
+                        items,
+                        entry,
+                        edit,
+                        folder: current_folder.clone(),
+                    }),
+                    Err(err) => {
+                        if !entry.path.exists() {
+                            vanished.push(entry.path);
+                        }
+                        errors.push(err);
                     }
                 }
             }
-            match result {
-                Ok(items) => trashed.push(TrashUndoEntry {
-                    items,
-                    entry,
-                    edit,
-                    folder: current_folder.clone(),
-                }),
-                Err(err) => {
-                    if !entry.path.exists() {
-                        vanished.push(entry.path);
+        } else {
+            for (entry, edit) in items_with_edits {
+                let mut result = file_actions::trash_file(&entry.path);
+                if retry_open_handles && result.is_err() && entry.path.exists() {
+                    // Allow any cancelled photo/video worker a brief window to close its file handle.
+                    for _ in 0..3 {
+                        std::thread::sleep(Duration::from_millis(50));
+                        if !entry.path.exists() {
+                            break;
+                        }
+                        result = file_actions::trash_file(&entry.path);
+                        if result.is_ok() {
+                            break;
+                        }
                     }
-                    errors.push(err);
+                }
+                match result {
+                    Ok(items) => trashed.push(TrashUndoEntry {
+                        items,
+                        entry,
+                        edit,
+                        folder: current_folder.clone(),
+                    }),
+                    Err(err) => {
+                        if !entry.path.exists() {
+                            vanished.push(entry.path);
+                        }
+                        errors.push(err);
+                    }
                 }
             }
         }

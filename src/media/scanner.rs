@@ -2,8 +2,14 @@ use super::{ExifDecoder, ScanFilter, metadata, scan_filter};
 use chrono::{DateTime, Local, Utc};
 use serde_json::Value;
 use std::{
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::UNIX_EPOCH,
 };
 use walkdir::WalkDir;
 
@@ -14,8 +20,57 @@ pub struct ImageEntry {
     pub orientation: u8,
     pub video: bool,
     pub date: Option<DateTime<Utc>>,
-    pub metadata: Value,
+    pub metadata: Arc<Value>,
     pub source: &'static str,
+    pub file_size: Option<u64>,
+    pub mtime_ns: Option<i128>,
+}
+
+pub fn mtime_nanos(meta: &fs::Metadata) -> Option<i128> {
+    let modified = meta.modified().ok()?;
+    match modified.duration_since(UNIX_EPOCH) {
+        Ok(d) => Some(d.as_nanos() as i128),
+        Err(err) => Some(-(err.duration().as_nanos() as i128)),
+    }
+}
+
+/// Platform change stamp derived from already-fetched `fs::Metadata` (0 extra syscalls).
+/// On Unix this mixes `(ino, ctime, ctime_nsec)` so tools like `exiftool -P` that preserve
+/// `mtime` and file length still invalidate cached metadata.
+pub fn file_change_stamp(meta: &fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for v in [meta.ino(), meta.ctime() as u64, meta.ctime_nsec() as u64] {
+            h ^= v;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0
+    }
+}
+
+/// Optional persistent cache for unchanged scanned files, keeping `src/media/`
+/// independent of application storage details.
+pub trait ScanCache: Sync {
+    fn load_batch(
+        &self,
+        items: &[(PathBuf, u64, i128, u64)],
+        decoder: ExifDecoder,
+        scan_filter: ScanFilter,
+    ) -> HashMap<PathBuf, ImageEntry>;
+    fn store_batch(
+        &self,
+        entries: &[ImageEntry],
+        stamps: &HashMap<PathBuf, u64>,
+        decoder: ExifDecoder,
+        scan_filter: ScanFilter,
+    );
 }
 
 impl ImageEntry {
@@ -61,6 +116,26 @@ pub fn scan_depth_with_progress(
     recursive: bool,
     decoder: ExifDecoder,
     scan_filter: ScanFilter,
+    progress: impl FnMut(usize, Option<usize>),
+) -> io::Result<ScanReport> {
+    scan_depth_cached(
+        directory,
+        recursive,
+        decoder,
+        scan_filter,
+        None,
+        None,
+        progress,
+    )
+}
+
+pub fn scan_depth_cached(
+    directory: &Path,
+    recursive: bool,
+    decoder: ExifDecoder,
+    scan_filter: ScanFilter,
+    cancel: Option<&AtomicBool>,
+    cache: Option<&dyn ScanCache>,
     mut progress: impl FnMut(usize, Option<usize>),
 ) -> io::Result<ScanReport> {
     progress(0, None);
@@ -71,8 +146,9 @@ pub fn scan_depth_with_progress(
             "Please choose a directory",
         ));
     }
+    let is_cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
     let mut report = ScanReport::default();
-    let mut files = Vec::new();
+    let mut discovered: Vec<(PathBuf, Option<u64>, Option<i128>, u64)> = Vec::new();
     // Never re-import our own generated thumbnails or files in the user's trash.
     let excluded = [
         crate::paths::cache_dir(),
@@ -80,7 +156,7 @@ pub fn scan_depth_with_progress(
         crate::paths::config_dir(),
         crate::paths::data_base().join("Trash"),
     ];
-    for entry in WalkDir::new(&directory)
+    for (idx, entry) in WalkDir::new(&directory)
         .follow_links(false)
         .max_depth(if recursive { usize::MAX } else { 1 })
         .into_iter()
@@ -91,45 +167,146 @@ pub fn scan_depth_with_progress(
             !excluded.iter().any(|p| e.path() == p)
                 && !scan_filter::is_excluded_entry_name(e.file_name(), e.file_type().is_dir())
         })
+        .enumerate()
     {
+        if idx & 127 == 0 && is_cancelled() {
+            return Ok(report);
+        }
         match entry {
             Ok(entry) if entry.file_type().is_file() => {
-                match scan_filter::matches_file(entry.path(), scan_filter) {
-                    Ok(true) => files.push(entry.into_path()),
-                    Ok(false) => {}
-                    Err(error) => report
-                        .warnings
-                        .push(format!("{}: {error}", entry.path().display())),
+                if scan_filter == ScanFilter::Extension
+                    && !scan_filter::matches_file(entry.path(), ScanFilter::Extension)
+                        .unwrap_or(false)
+                {
+                    continue;
                 }
+                let (size, mtime, stamp) = entry
+                    .metadata()
+                    .ok()
+                    .map(|m| (Some(m.len()), mtime_nanos(&m), file_change_stamp(&m)))
+                    .unwrap_or((None, None, 0));
+                discovered.push((entry.into_path(), size, mtime, stamp));
             }
             Ok(_) => {}
             Err(error) => report.warnings.push(error.to_string()),
         }
     }
-    let total = files.len();
-    progress(0, Some(total));
-    let mut completed = 0;
-    let reader = matches!(decoder, ExifDecoder::Auto | ExifDecoder::Rust)
-        .then(metadata::rust_reader::Reader::new);
+    if is_cancelled() {
+        return Ok(report);
+    }
+
+    // Consult persistent scan cache before opening files for magic-byte sniffing or EXIF parsing.
+    let mut cached_hits = HashMap::new();
+    if let Some(cache) = cache {
+        let lookup: Vec<(PathBuf, u64, i128, u64)> = discovered
+            .iter()
+            .filter_map(|(path, size, mtime, stamp)| {
+                Some((path.clone(), (*size)?, (*mtime)?, *stamp))
+            })
+            .collect();
+        cached_hits = cache.load_batch(&lookup, decoder, scan_filter);
+    }
+
+    let mut uncached_candidates = Vec::new();
+    let mut fs_stats: HashMap<PathBuf, (Option<u64>, Option<i128>)> =
+        HashMap::with_capacity(discovered.len());
+    let mut fs_stamps: HashMap<PathBuf, u64> = HashMap::with_capacity(discovered.len());
+    for (path, size, mtime, stamp) in discovered {
+        if let Some(entry) = cached_hits.remove(&path) {
+            report.images.push(entry);
+        } else {
+            fs_stats.insert(path.clone(), (size, mtime));
+            fs_stamps.insert(path.clone(), stamp);
+            uncached_candidates.push(path);
+        }
+    }
+
+    // In MagicBytes mode, sniff uncached files in parallel.
+    let files: Vec<PathBuf> = if scan_filter == ScanFilter::MagicBytes
+        && uncached_candidates.len() >= 8
+    {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(2, 8)
+            .min(uncached_candidates.len());
+        let chunk_size = uncached_candidates.len().div_ceil(workers);
+        let mut results: Vec<(Vec<PathBuf>, Vec<String>)> = vec![(Vec::new(), Vec::new()); workers];
+        std::thread::scope(|scope| {
+            for (slot, chunk) in results
+                .iter_mut()
+                .zip(uncached_candidates.chunks(chunk_size))
+            {
+                scope.spawn(move || {
+                    for path in chunk {
+                        if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                            break;
+                        }
+                        match scan_filter::matches_file(path, scan_filter) {
+                            Ok(true) => slot.0.push(path.clone()),
+                            Ok(false) => {}
+                            Err(error) => {
+                                slot.1.push(format!("{}: {error}", path.display()));
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let mut matched = Vec::new();
+        for (paths, warnings) in results {
+            matched.extend(paths);
+            report.warnings.extend(warnings);
+        }
+        matched
+    } else if scan_filter == ScanFilter::MagicBytes {
+        let mut matched = Vec::with_capacity(uncached_candidates.len());
+        for path in uncached_candidates {
+            match scan_filter::matches_file(&path, scan_filter) {
+                Ok(true) => matched.push(path),
+                Ok(false) => {}
+                Err(error) => report.warnings.push(format!("{}: {error}", path.display())),
+            }
+        }
+        matched
+    } else {
+        uncached_candidates
+    };
+
+    if is_cancelled() {
+        return Ok(report);
+    }
+
+    let cached_count = report.images.len();
+    let total = cached_count + files.len();
+    progress(cached_count, Some(total));
+    let mut completed = cached_count;
     for batch in files.chunks(64) {
+        if is_cancelled() {
+            return Ok(report);
+        }
+        let before_len = report.images.len();
         match decoder {
-            ExifDecoder::Auto => inspect_batch(batch, &mut report, reader.as_ref().unwrap())?,
-            ExifDecoder::Exiftool => inspect_exiftool_batch(batch, &mut report)?,
+            ExifDecoder::Auto => inspect_batch_parallel(batch, &mut report, &fs_stats, true)?,
+            ExifDecoder::Exiftool => {
+                inspect_exiftool_batch_with_stats(batch, &mut report, &fs_stats)?
+            }
             ExifDecoder::Exiv2 => {
                 let (records, warnings) = metadata::exiv2::read_batch(batch)?;
                 report.warnings.extend(warnings);
-                append_records(records, &mut report);
+                append_records_with_stats(records, &mut report, &fs_stats);
             }
-            ExifDecoder::Rust => {
-                for path in batch {
-                    match reader.as_ref().unwrap().read(path) {
-                        Ok(record) => append_records(vec![record], &mut report),
-                        Err(error) => report
-                            .warnings
-                            .push(format!("{}: exiftool-rs: {error}", path.display())),
-                    }
-                }
-            }
+            ExifDecoder::Rust => inspect_batch_parallel(batch, &mut report, &fs_stats, false)?,
+        }
+        if let Some(cache) = cache
+            && report.images.len() > before_len
+        {
+            cache.store_batch(
+                &report.images[before_len..],
+                &fs_stamps,
+                decoder,
+                scan_filter,
+            );
         }
         completed += batch.len();
         progress(completed, Some(total));
@@ -143,13 +320,95 @@ pub fn scan_depth_with_progress(
     Ok(report)
 }
 
+/// Inspect a targeted set of files (for incremental filesystem watcher refreshes).
+/// Applies the same excluded-folder and hidden-ancestor rules as a full directory walk.
+pub fn inspect_paths(
+    root: &Path,
+    paths: &[PathBuf],
+    decoder: ExifDecoder,
+    scan_filter: ScanFilter,
+    cache: Option<&dyn ScanCache>,
+) -> io::Result<ScanReport> {
+    let mut report = ScanReport::default();
+    let mut fs_stats: HashMap<PathBuf, (Option<u64>, Option<i128>)> = HashMap::new();
+    let mut fs_stamps: HashMap<PathBuf, u64> = HashMap::new();
+    let mut files = Vec::new();
+    let excluded = [
+        crate::paths::cache_dir(),
+        crate::paths::data_dir(),
+        crate::paths::config_dir(),
+        crate::paths::data_base().join("Trash"),
+    ];
+    'paths: for path in paths {
+        if excluded.iter().any(|p| path.starts_with(p)) {
+            continue;
+        }
+        if let Ok(rel) = path.strip_prefix(root) {
+            let mut cur = root.to_path_buf();
+            let comps: Vec<_> = rel.components().collect();
+            for (i, comp) in comps.iter().enumerate() {
+                let is_dir = i + 1 < comps.len();
+                cur.push(comp.as_os_str());
+                if excluded.contains(&cur)
+                    || scan_filter::is_excluded_entry_name(comp.as_os_str(), is_dir)
+                {
+                    continue 'paths;
+                }
+            }
+        } else if path
+            .file_name()
+            .is_some_and(|n| scan_filter::is_excluded_entry_name(n, false))
+        {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        if !scan_filter::matches_file(path, scan_filter).unwrap_or(false) {
+            continue;
+        }
+        fs_stats.insert(path.clone(), (Some(meta.len()), mtime_nanos(&meta)));
+        fs_stamps.insert(path.clone(), file_change_stamp(&meta));
+        files.push(path.clone());
+    }
+    for batch in files.chunks(64) {
+        let before_len = report.images.len();
+        match decoder {
+            ExifDecoder::Auto => inspect_batch_parallel(batch, &mut report, &fs_stats, true)?,
+            ExifDecoder::Exiftool => {
+                inspect_exiftool_batch_with_stats(batch, &mut report, &fs_stats)?
+            }
+            ExifDecoder::Exiv2 => {
+                let (records, warnings) = metadata::exiv2::read_batch(batch)?;
+                report.warnings.extend(warnings);
+                append_records_with_stats(records, &mut report, &fs_stats);
+            }
+            ExifDecoder::Rust => inspect_batch_parallel(batch, &mut report, &fs_stats, false)?,
+        }
+        if let Some(cache) = cache
+            && report.images.len() > before_len
+        {
+            cache.store_batch(
+                &report.images[before_len..],
+                &fs_stamps,
+                decoder,
+                scan_filter,
+            );
+        }
+    }
+    Ok(report)
+}
+
 /// Inspect a single media file (e.g. a cached device original) into an `ImageEntry`.
 pub fn inspect_file(path: &Path, decoder: ExifDecoder, is_video_hint: bool) -> ImageEntry {
     let batch = [path.to_path_buf()];
     let mut report = ScanReport::default();
     let _ = match decoder {
         ExifDecoder::Auto => {
-            let reader = metadata::rust_reader::Reader::new();
+            let reader = metadata::rust_reader::pooled();
             inspect_batch(&batch, &mut report, &reader)
         }
         ExifDecoder::Exiftool => inspect_exiftool_batch(&batch, &mut report),
@@ -157,7 +416,7 @@ pub fn inspect_file(path: &Path, decoder: ExifDecoder, is_video_hint: bool) -> I
             append_records(records, &mut report);
         }),
         ExifDecoder::Rust => {
-            let reader = metadata::rust_reader::Reader::new();
+            let reader = metadata::rust_reader::pooled();
             if let Ok(record) = reader.read(path) {
                 append_records(vec![record], &mut report);
             }
@@ -173,8 +432,10 @@ pub fn inspect_file(path: &Path, decoder: ExifDecoder, is_video_hint: bool) -> I
         .map(|e| e.to_ascii_uppercase())
         .unwrap_or_default();
     let fs_meta = fs::metadata(path).ok();
+    let file_size = fs_meta.as_ref().map(|m| m.len());
+    let mtime_ns = fs_meta.as_ref().and_then(mtime_nanos);
     let mut metadata = serde_json::Map::new();
-    if let Some(size) = fs_meta.as_ref().map(|m| m.len()) {
+    if let Some(size) = file_size {
         metadata.insert("FileSize".into(), Value::from(size));
     }
     ImageEntry {
@@ -185,9 +446,77 @@ pub fn inspect_file(path: &Path, decoder: ExifDecoder, is_video_hint: bool) -> I
         date: fs_meta
             .and_then(|m| m.modified().ok())
             .map(DateTime::<Utc>::from),
-        metadata: Value::Object(metadata),
+        metadata: Arc::new(Value::Object(metadata)),
         source: "File modified",
+        file_size,
+        mtime_ns,
     }
+}
+
+fn inspect_batch_parallel(
+    paths: &[PathBuf],
+    report: &mut ScanReport,
+    fs_stats: &HashMap<PathBuf, (Option<u64>, Option<i128>)>,
+    with_fallback: bool,
+) -> io::Result<()> {
+    if paths.len() < 4 {
+        let reader = metadata::rust_reader::pooled();
+        let mut retry = Vec::new();
+        for path in paths {
+            match reader.read(path) {
+                Ok(record) => append_records_with_stats(vec![record], report, fs_stats),
+                Err(error) => {
+                    if with_fallback {
+                        retry.push(path.clone());
+                    } else {
+                        report
+                            .warnings
+                            .push(format!("{}: exiftool-rs: {error}", path.display()));
+                    }
+                }
+            }
+        }
+        if with_fallback && !retry.is_empty() {
+            inspect_exiftool_batch_with_stats(&retry, report, fs_stats)?;
+        }
+        return Ok(());
+    }
+
+    let workers = metadata::rust_reader::pool_size().min(paths.len());
+    let chunk_size = paths.len().div_ceil(workers);
+    let mut per_worker: Vec<Vec<(PathBuf, Result<Value, String>)>> = vec![Vec::new(); workers];
+    std::thread::scope(|scope| {
+        for (slot, chunk) in per_worker.iter_mut().zip(paths.chunks(chunk_size)) {
+            scope.spawn(move || {
+                let reader = metadata::rust_reader::pooled();
+                slot.reserve(chunk.len());
+                for path in chunk {
+                    slot.push((path.clone(), reader.read(path)));
+                }
+            });
+        }
+    });
+    let mut retry = Vec::new();
+    for worker_results in per_worker {
+        for (path, outcome) in worker_results {
+            match outcome {
+                Ok(record) => append_records_with_stats(vec![record], report, fs_stats),
+                Err(error) => {
+                    if with_fallback {
+                        retry.push(path);
+                    } else {
+                        report
+                            .warnings
+                            .push(format!("{}: exiftool-rs: {error}", path.display()));
+                    }
+                }
+            }
+        }
+    }
+    if with_fallback && !retry.is_empty() {
+        inspect_exiftool_batch_with_stats(&retry, report, fs_stats)?;
+    }
+    Ok(())
 }
 
 fn inspect_batch(
@@ -223,8 +552,17 @@ fn inspect_with_reader(
 }
 
 fn inspect_exiftool_batch(paths: &[PathBuf], report: &mut ScanReport) -> io::Result<()> {
+    let empty = HashMap::new();
+    inspect_exiftool_batch_with_stats(paths, report, &empty)
+}
+
+fn inspect_exiftool_batch_with_stats(
+    paths: &[PathBuf],
+    report: &mut ScanReport,
+    fs_stats: &HashMap<PathBuf, (Option<u64>, Option<i128>)>,
+) -> io::Result<()> {
     let (records, warnings) = metadata::exiftool::read_batch(paths)?;
-    append_records(records, report);
+    append_records_with_stats(records, report, fs_stats);
     if report.warnings.is_empty() {
         report.warnings.extend(warnings);
     }
@@ -232,6 +570,15 @@ fn inspect_exiftool_batch(paths: &[PathBuf], report: &mut ScanReport) -> io::Res
 }
 
 fn append_records(records: Vec<Value>, report: &mut ScanReport) {
+    let empty = HashMap::new();
+    append_records_with_stats(records, report, &empty);
+}
+
+fn append_records_with_stats(
+    records: Vec<Value>,
+    report: &mut ScanReport,
+    fs_stats: &HashMap<PathBuf, (Option<u64>, Option<i128>)>,
+) {
     for record in records {
         let mut record = record;
         metadata::normalize(&mut record);
@@ -266,10 +613,14 @@ fn append_records(records: Vec<Value>, report: &mut ScanReport) {
                 .is_some_and(|v| v.is_finite() && v >= 0.0);
         let capture = metadata::capture_date(&record);
         let mut cached_meta: Option<fs::Metadata> = None;
+        let (mut known_size, mut known_mtime) =
+            fs_stats.get(&path).copied().unwrap_or((None, None));
         let (date, source) = match capture {
             Some((date, source)) => (Some(date), source),
             None => match fs::metadata(&path) {
                 Ok(metadata) => {
+                    known_size = Some(metadata.len());
+                    known_mtime = mtime_nanos(&metadata);
                     let result = match metadata.modified().or_else(|_| metadata.created()) {
                         Ok(date) => (Some(DateTime::<Utc>::from(date)), "File timestamp"),
                         Err(_) => (None, "Unknown"),
@@ -283,22 +634,33 @@ fn append_records(records: Vec<Value>, report: &mut ScanReport) {
                 }
             },
         };
+        if (known_size.is_none() || known_mtime.is_none())
+            && cached_meta.is_none()
+            && let Ok(meta) = fs::metadata(&path)
+        {
+            known_size = Some(meta.len());
+            known_mtime = mtime_nanos(&meta);
+            cached_meta = Some(meta);
+        }
         if !has_file_size
-            && let Some(size) = cached_meta
-                .or_else(|| fs::metadata(&path).ok())
-                .map(|m| m.len())
+            && let Some(size) = known_size.or_else(|| cached_meta.as_ref().map(|m| m.len()))
             && let Some(obj) = record.as_object_mut()
         {
             obj.insert("FileSize".into(), Value::from(size));
         }
+        let orientation = record["Orientation"].as_u64().unwrap_or(1) as u8;
+        let format = record["FileType"].as_str().unwrap_or("IMG").to_owned();
+        let file_size = known_size.or_else(|| record["FileSize"].as_u64());
         report.images.push(ImageEntry {
-            metadata: record.clone(),
+            metadata: Arc::new(record),
             video: is_video,
-            orientation: record["Orientation"].as_u64().unwrap_or(1) as u8,
+            orientation,
             path,
-            format: record["FileType"].as_str().unwrap_or("IMG").to_owned(),
+            format,
             date,
             source,
+            file_size,
+            mtime_ns: known_mtime,
         });
     }
 }

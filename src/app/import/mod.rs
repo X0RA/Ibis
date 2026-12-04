@@ -412,10 +412,24 @@ pub fn install(
         let weak = w.as_weak();
         let browser = browser.clone();
         let on_open_preview = on_open_preview.clone();
+        let mut last_scan_refilter = std::time::Instant::now() - Duration::from_secs(10);
+        let mut pending_items_dirty = false;
         poll_timer.start(TimerMode::Repeated, Duration::from_millis(50), move || {
             let Some(w) = weak.upgrade() else { return };
+            let active_page = w.get_active_page();
+            if active_page != PAGE_IMPORT_DEVICES && active_page != PAGE_IMPORT_BROWSER {
+                let state = browser.borrow();
+                if state.listing.is_none()
+                    && state.thumbnails.is_none()
+                    && state.opening.is_none()
+                    && state.importing.is_none()
+                {
+                    return;
+                }
+            }
             let mut needs_render = false;
             let mut needs_thumbs = false;
+            let mut updated_thumb_uris: Vec<String> = Vec::new();
             let mut open_ready: Option<(PathBuf, String, bool)> = None;
 
             {
@@ -442,11 +456,14 @@ pub fn install(
                                 }
                                 Message::Items(items) => {
                                     state.items.extend(items);
-                                    state.refilter();
-                                    needs_render = true;
+                                    pending_items_dirty = true;
                                 }
                                 Message::Done => {
                                     state.list_done = true;
+                                    if pending_items_dirty {
+                                        state.refilter();
+                                        pending_items_dirty = false;
+                                    }
                                     w.set_import_loading(false);
                                     if w.get_import_phone_browser() {
                                         update_source_apps(&w, &state, "");
@@ -459,6 +476,11 @@ pub fn install(
                                 }
                                 Message::Error(error) => {
                                     state.list_done = true;
+                                    if pending_items_dirty {
+                                        state.refilter();
+                                        pending_items_dirty = false;
+                                        needs_render = true;
+                                    }
                                     w.set_import_loading(false);
                                     w.set_import_media_error(error.into());
                                 }
@@ -466,6 +488,10 @@ pub fn install(
                                     state.listing = None;
                                     if w.get_import_loading() {
                                         state.list_done = true;
+                                        if pending_items_dirty {
+                                            state.refilter();
+                                            pending_items_dirty = false;
+                                        }
                                         w.set_import_loading(false);
                                         needs_render = true;
                                         needs_thumbs = true;
@@ -484,9 +510,10 @@ pub fn install(
                                     if let Some(path) = path
                                         && let Ok(image) = Image::load_from_path(&path)
                                     {
-                                        state.previews.insert(uri, image);
+                                        state.evict_previews_if_over(255);
+                                        state.previews.insert(uri.clone(), image);
                                     }
-                                    needs_render = true;
+                                    updated_thumb_uris.push(uri);
                                 }
                                 Message::Exit => state.thumbnails = None,
                                 _ => {}
@@ -633,8 +660,21 @@ pub fn install(
                         }
                     }
                 }
+                if pending_items_dirty
+                    && (last_scan_refilter.elapsed() >= Duration::from_millis(300)
+                        || state.visible.is_empty())
+                {
+                    state.refilter();
+                    pending_items_dirty = false;
+                    last_scan_refilter = std::time::Instant::now();
+                    needs_render = true;
+                }
                 if needs_render {
                     render_grid(&w, &state);
+                } else if !updated_thumb_uris.is_empty() {
+                    for uri in &updated_thumb_uris {
+                        browser::update_thumbnail_cell(&w, &state, uri);
+                    }
                 }
                 if needs_thumbs {
                     request_page_thumbnails(&w, &mut state);

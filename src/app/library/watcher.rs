@@ -7,10 +7,7 @@ use std::{
     cell::Cell,
     path::PathBuf,
     rc::Rc,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -181,28 +178,65 @@ pub(super) fn start_runtime(
 ) -> super::Runtime {
     let weak = w.as_weak();
     let s = state.clone();
-    let dirty = Arc::new(AtomicU64::new(0));
-    let change = dirty.clone();
+    #[derive(Default)]
+    struct WatchQueue {
+        seq: u64,
+        paths: std::collections::HashSet<PathBuf>,
+        full_rescan: bool,
+    }
+    let watch_queue = Arc::new(Mutex::new(WatchQueue::default()));
+    let queue_writer = watch_queue.clone();
     let watch_suppressor = suppressor.clone();
     let ignored = [
         crate::paths::cache_dir(),
         crate::paths::data_dir(),
         crate::paths::data_base().join("Trash"),
     ];
-    let mut watcher =
-        notify::recommended_watcher(move |event: Result<notify::Event, notify::Error>| {
-            if let Ok(e) = event
-                && watch_suppressor
+    let mut watcher = notify::recommended_watcher(
+        move |event: Result<notify::Event, notify::Error>| match event {
+            Ok(e) => {
+                if watch_suppressor
                     .lock()
                     .unwrap()
                     .should_notify(&e, &ignored, Instant::now())
-            {
-                change.fetch_add(1, Ordering::Relaxed);
+                {
+                    let mut q = queue_writer.lock().unwrap();
+                    q.seq = q.seq.wrapping_add(1);
+                    let is_dir_or_rename = matches!(
+                        e.kind,
+                        notify::EventKind::Create(notify::event::CreateKind::Folder)
+                            | notify::EventKind::Remove(notify::event::RemoveKind::Folder)
+                            | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+                    );
+                    if e.paths.is_empty() || is_dir_or_rename || q.paths.len() >= 128 {
+                        q.full_rescan = true;
+                    } else {
+                        for p in e.paths {
+                            let norm = normalize_watch_path(&p);
+                            if norm.is_dir() {
+                                q.full_rescan = true;
+                            } else {
+                                q.paths.insert(norm);
+                            }
+                        }
+                        if q.paths.len() > 128 {
+                            q.full_rescan = true;
+                        }
+                    }
+                }
             }
-        })
-        .ok();
+            Err(_) => {
+                let mut q = queue_writer.lock().unwrap();
+                q.seq = q.seq.wrapping_add(1);
+                q.full_rescan = true;
+            }
+        },
+    )
+    .ok();
     let mut watched = PathBuf::new();
-    let mut last_dirty = 0;
+    let mut watched_is_dir = false;
+    let mut last_dir_check = Instant::now() - Duration::from_secs(10);
+    let mut last_dirty = 0u64;
     let mut changed_at = Instant::now();
     let mut pending_change = false;
     let mut was_paused = false;
@@ -210,6 +244,7 @@ pub(super) fn start_runtime(
     let mut revision = -1;
     let mut started = Instant::now();
     let mut showing = false;
+    let mut slide_progress_nonzero = false;
     let timer = slint::Timer::default();
     timer.start(
         slint::TimerMode::Repeated,
@@ -219,13 +254,15 @@ pub(super) fn start_runtime(
 
             {
                 let mut s = s.lock().unwrap();
-                for (generation, path, result) in worker.results.try_iter().take(24) {
-                    if generation != s.scan_id || !s.all.iter().any(|e| e.path == path) {
+                for (generation, path, result) in worker.results.try_iter().take(32) {
+                    if generation != s.scan_id || !s.entry_index.contains_key(&path) {
                         continue;
                     }
                     match result {
-                        Ok(p) => {
-                            s.thumbs.insert(path.clone(), p);
+                        Ok(decoded) => {
+                            s.thumbs.insert(path.clone(), decoded.cache_path);
+                            let image = slint::Image::from_rgba8(decoded.buffer);
+                            super::projection::thumb_cache_insert(&path, image);
                             super::projection::update_row(&w, &s, &path);
                         }
                         Err(_) => {
@@ -233,38 +270,49 @@ pub(super) fn start_runtime(
                         }
                     }
                 }
-                if s.thumbs.len() > 256 {
-                    let keep = s.wanted.clone();
-                    let removed = s
-                        .thumbs
-                        .keys()
-                        .filter(|p| !keep.contains(*p))
-                        .cloned()
-                        .collect::<Vec<_>>();
+                if super::projection::thumb_cache_len() > 320 {
+                    let removed = super::projection::thumb_cache_evict(&s.wanted, 280);
                     for path in removed {
-                        s.thumbs.remove(&path);
                         super::projection::update_row(&w, &s, &path);
                     }
                 }
             }
-            let folder = PathBuf::from(w.get_folder().as_str());
-            if folder != watched && folder.is_dir() {
-                if let Some(watcher) = watcher.as_mut() {
-                    if !watched.as_os_str().is_empty() {
-                        let _ = watcher.unwatch(&watched);
+            let on_library = w.get_active_page() == PAGE_LIBRARY;
+            let folder_str = w.get_folder();
+            let folder = PathBuf::from(folder_str.as_str());
+            if folder != watched {
+                watched_is_dir = !folder.as_os_str().is_empty() && folder.is_dir();
+                last_dir_check = Instant::now();
+                if watched_is_dir {
+                    if let Some(watcher) = watcher.as_mut() {
+                        if !watched.as_os_str().is_empty() {
+                            let _ = watcher.unwatch(&watched);
+                        }
+                        let mode = if s.lock().unwrap().recursive {
+                            notify::RecursiveMode::Recursive
+                        } else {
+                            notify::RecursiveMode::NonRecursive
+                        };
+                        if let Err(e) = watcher.watch(&folder, mode) {
+                            w.set_action_status(format!("Folder watching unavailable: {e}").into());
+                        }
                     }
-                    let mode = if s.lock().unwrap().recursive {
-                        notify::RecursiveMode::Recursive
-                    } else {
-                        notify::RecursiveMode::NonRecursive
-                    };
-                    if let Err(e) = watcher.watch(&folder, mode) {
-                        w.set_action_status(format!("Folder watching unavailable: {e}").into());
-                    }
+                    watched = folder.clone();
+                    let mut q = watch_queue.lock().unwrap();
+                    q.paths.clear();
+                    q.full_rescan = false;
+                    last_dirty = q.seq;
+                    pending_change = false;
+                    resume_pending = false;
                 }
-                watched = folder.clone();
+            } else if on_library
+                && !watched.as_os_str().is_empty()
+                && last_dir_check.elapsed() >= Duration::from_secs(2)
+            {
+                watched_is_dir = watched.is_dir();
+                last_dir_check = Instant::now();
             }
-            let now = dirty.load(Ordering::Relaxed);
+            let now = watch_queue.lock().unwrap().seq;
             if now != last_dirty {
                 last_dirty = now;
                 changed_at = Instant::now();
@@ -279,39 +327,54 @@ pub(super) fn start_runtime(
             was_paused = paused;
             if pending_change
                 && !paused
-                && w.get_active_page() == PAGE_LIBRARY
-                && folder.is_dir()
+                && on_library
+                && watched_is_dir
                 && (resume_pending || changed_at.elapsed() > Duration::from_millis(700))
-                && !s.lock().unwrap().scanning
-                && !s.lock().unwrap().duplicate_scanning
-                && !s.lock().unwrap().metadata_busy
                 && !operation.get()
             {
-                pending_change = false;
-                resume_pending = false;
-                super::scan::start_scan(&w, folder, s.clone());
+                let busy = {
+                    let st = s.lock().unwrap();
+                    st.scanning || st.refresh_in_flight || st.duplicate_scanning || st.metadata_busy
+                };
+                if !busy {
+                    pending_change = false;
+                    let force_full = resume_pending;
+                    resume_pending = false;
+                    let (full_rescan, paths) = {
+                        let mut q = watch_queue.lock().unwrap();
+                        let full = force_full || q.full_rescan || q.paths.is_empty();
+                        q.full_rescan = false;
+                        let paths: Vec<PathBuf> = q.paths.drain().collect();
+                        (full, paths)
+                    };
+                    if full_rescan {
+                        super::scan::start_scan(&w, folder, s.clone());
+                    } else {
+                        super::scan::incremental_refresh(&w, folder, paths, s.clone());
+                    }
+                }
             }
-            if revision != w.get_photo_revision() || showing != w.get_slideshow() {
+            let slideshow = w.get_slideshow();
+            let viewer_open = w.get_viewer_open();
+            if revision != w.get_photo_revision() || showing != slideshow {
                 revision = w.get_photo_revision();
-                showing = w.get_slideshow();
+                showing = slideshow;
                 started = Instant::now();
                 if showing && w.get_is_video() {
                     w.invoke_video_pause(false);
                 }
             }
-            w.set_slide_progress(if w.get_slideshow() && w.get_viewer_open() {
-                if w.get_is_video() {
+            if slideshow && viewer_open {
+                let progress = if w.get_is_video() {
                     (w.get_video_position() / w.get_video_duration().max(0.001)).clamp(0., 1.)
                 } else if w.get_photo_loading() {
                     0.
                 } else {
                     (started.elapsed().as_secs_f32() / w.get_slide_seconds().max(1) as f32)
                         .clamp(0., 1.)
-                }
-            } else {
-                0.
-            });
-            if w.get_slideshow() && w.get_viewer_open() {
+                };
+                w.set_slide_progress(progress);
+                slide_progress_nonzero = progress > 0.;
                 let ready = if w.get_is_video() {
                     w.get_video_ended()
                         || !w.get_video_error().is_empty()
@@ -330,6 +393,9 @@ pub(super) fn start_runtime(
                         w.set_slideshow(false);
                     }
                 }
+            } else if slide_progress_nonzero {
+                w.set_slide_progress(0.);
+                slide_progress_nonzero = false;
             }
         },
     );
@@ -342,6 +408,8 @@ pub(super) fn start_runtime(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
     fn watcher_suppressor_ignores_self_mutations_but_allows_external_events() {

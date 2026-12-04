@@ -75,27 +75,29 @@ impl Filter {
                 3 => item.metadata.origin == Origin::Unknown,
                 _ => false,
             }
-            && format!(
-                "{} {}",
-                item.metadata.camera_make, item.metadata.camera_model
-            )
-            .to_lowercase()
-            .contains(&self.camera)
-            && (if self.source_app.starts_with("bundle:")
-                || self.source_app.starts_with("name:")
-                || self.source_app == "unknown:"
-            {
-                source_apps::key(&item.metadata) == self.source_app
-            } else {
-                format!(
+            && (self.camera.is_empty()
+                || format!(
                     "{} {}",
-                    item.metadata.source_app, item.metadata.source_bundle
+                    item.metadata.camera_make, item.metadata.camera_model
                 )
                 .to_lowercase()
-                .contains(&self.source_app)
-            })
+                .contains(&self.camera))
+            && (self.source_app.is_empty()
+                || if self.source_app.starts_with("bundle:")
+                    || self.source_app.starts_with("name:")
+                    || self.source_app == "unknown:"
+                {
+                    source_apps::key(&item.metadata) == self.source_app
+                } else {
+                    format!(
+                        "{} {}",
+                        item.metadata.source_app, item.metadata.source_bundle
+                    )
+                    .to_lowercase()
+                    .contains(&self.source_app)
+                })
             && (self.kind == 0 || (self.kind == 1 && !item.video) || (self.kind == 2 && item.video))
-            && item.name.to_lowercase().contains(&self.search)
+            && (self.search.is_empty() || item.name.to_lowercase().contains(&self.search))
             && (self.from.is_empty() || (!item.date.is_empty() && item.date >= self.from))
             && (self.to.is_empty() || (!item.date.is_empty() && item.date <= self.to))
             && self.min.is_none_or(|min| item.size >= min)

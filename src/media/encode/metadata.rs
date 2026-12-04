@@ -26,6 +26,57 @@ pub fn copy_photo_metadata(
         return Ok(());
     }
 
+    if let (Some(src_str), Some(dst_str)) = (
+        crate::media::metadata::exiftool::stay_open_safe_path(src),
+        crate::media::metadata::exiftool::stay_open_safe_path(dst),
+    ) {
+        let mut args: Vec<String> = vec![
+            "-overwrite_original".into(),
+            "-m".into(),
+            "-TagsFromFile".into(),
+            src_str,
+            "-all:all".into(),
+            "--ThumbnailImage".into(),
+            "--PreviewImage".into(),
+            "--JpgFromRaw".into(),
+            "-EXIF:Orientation#=1".into(),
+            "-XMP-tiff:Orientation#=1".into(),
+            "-Orientation#=1".into(),
+        ];
+        if !preserve_source_icc {
+            args.push("--ICC_Profile".into());
+            args.push("-EXIF:ColorSpace=sRGB".into());
+            args.push("-InteropIndex=R98".into());
+        }
+        let _ = resized;
+        if output_dims.0 > 0 && output_dims.1 > 0 {
+            args.push(format!("-ExifImageWidth={}", output_dims.0));
+            args.push(format!("-ExifImageHeight={}", output_dims.1));
+        }
+        let _ = target_format;
+        args.push(dst_str);
+        if let Ok((stdout, stderr)) = crate::media::metadata::exiftool::run_stay_open_write(&args) {
+            let trimmed = stderr.trim();
+            let stdout_str = String::from_utf8_lossy(&stdout);
+            let updated_ok = stdout_str.contains("1 image files updated")
+                || stdout_str.contains("1 image files unchanged");
+            if trimmed.contains("Error:")
+                || stdout_str.contains("weren't updated due to errors")
+                || !updated_ok
+            {
+                return Err(format!(
+                    "Metadata copy failed: {}",
+                    if trimmed.is_empty() {
+                        stdout_str.trim()
+                    } else {
+                        trimmed
+                    }
+                ));
+            }
+            return Ok(());
+        }
+    }
+
     let mut cmd = crate::runtime::tool("exiftool");
     cmd.args([
         "-overwrite_original",
@@ -83,6 +134,45 @@ pub fn copy_video_metadata(
 ) -> Result<(), String> {
     if !container.supports_exiftool_write() {
         return Ok(());
+    }
+    if let (Some(src_str), Some(dst_str)) = (
+        crate::media::metadata::exiftool::stay_open_safe_path(src),
+        crate::media::metadata::exiftool::stay_open_safe_path(dst),
+    ) {
+        let args: Vec<String> = vec![
+            "-overwrite_original".into(),
+            "-m".into(),
+            "-api".into(),
+            "LargeFileSupport=1".into(),
+            "-TagsFromFile".into(),
+            src_str,
+            "-Keys:All".into(),
+            "-QuickTime:CreateDate".into(),
+            "-QuickTime:CreationDate".into(),
+            "-QuickTime:GPSCoordinates".into(),
+            "-UserData:GPSCoordinates".into(),
+            dst_str,
+        ];
+        if let Ok((stdout, stderr)) = crate::media::metadata::exiftool::run_stay_open_write(&args) {
+            let trimmed = stderr.trim();
+            let stdout_str = String::from_utf8_lossy(&stdout);
+            let completed = stdout_str.contains("image files updated")
+                || stdout_str.contains("image files unchanged");
+            if trimmed.contains("Error:")
+                || stdout_str.contains("weren't updated due to errors")
+                || (!completed && !trimmed.is_empty())
+            {
+                return Err(format!(
+                    "Video metadata copy warning: {}",
+                    if trimmed.is_empty() {
+                        stdout_str.trim()
+                    } else {
+                        trimmed
+                    }
+                ));
+            }
+            return Ok(());
+        }
     }
     let mut cmd = crate::runtime::tool("exiftool");
     cmd.args([

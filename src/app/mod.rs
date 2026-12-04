@@ -356,7 +356,14 @@ pub fn run(
                     {
                         let mut state = state.lock().unwrap();
                         state.active = None;
-                        library::project(&window, &mut state);
+                        if state.library_dirty {
+                            state.library_dirty = false;
+                            library::project(&window, &mut state);
+                        } else {
+                            // Viewer filmstrip browsing may have evicted grid thumbnails;
+                            // re-request any missing visible tiles now that the grid is back.
+                            library::projection::request_visible(&mut state);
+                        }
                     }
                     if window.get_active_page() == PAGE_LIBRARY {
                         window.invoke_focus_library();
@@ -437,6 +444,7 @@ pub fn run(
     }
     let result = window.run();
     updates::shutdown();
+    crate::media::metadata::exiftool::shutdown_stay_open();
     if let Some(player) = &player {
         player.stop();
     }

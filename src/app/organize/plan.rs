@@ -375,10 +375,8 @@ pub fn preview_from_plan(plan: &[PlannedItem], destination: &Path) -> OrganizePr
 
     for item in plan {
         preview.file_count += 1;
-        let bytes = fs::metadata(&item.entry.path)
-            .map(|m| m.len())
-            .ok()
-            .or_else(|| catalog::file_size(&item.entry))
+        let bytes = catalog::file_size(&item.entry)
+            .or_else(|| fs::metadata(&item.entry.path).map(|m| m.len()).ok())
             .unwrap_or(0);
         preview.total_bytes = preview.total_bytes.saturating_add(bytes);
 

@@ -183,14 +183,22 @@ fn probe_capabilities() -> VideoCapabilities {
         ("av1_vaapi", "Hardware · VA-API (AV1)", VideoCodec::Av1),
     ];
 
-    for &(name, label, codec) in hw_candidates {
-        if !listed.contains(name) {
-            continue;
+    let to_probe: Vec<&(&str, &str, VideoCodec)> = hw_candidates
+        .iter()
+        .filter(|&&(name, _, _)| {
+            listed.contains(name) && (!name.ends_with("_vaapi") || vaapi_device)
+        })
+        .collect();
+    let mut probed = vec![false; to_probe.len()];
+    std::thread::scope(|scope| {
+        for (slot, &&(name, _, _)) in probed.iter_mut().zip(to_probe.iter()) {
+            scope.spawn(move || {
+                *slot = test_hw_encoder(name, vaapi_device);
+            });
         }
-        if name.ends_with("_vaapi") && !vaapi_device {
-            continue;
-        }
-        if test_hw_encoder(name, vaapi_device) {
+    });
+    for (&(name, label, codec), ok) in to_probe.into_iter().zip(probed) {
+        if ok {
             caps.encoders.push(EncoderOption {
                 name: name.into(),
                 label: label.into(),

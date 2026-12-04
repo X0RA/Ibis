@@ -87,8 +87,71 @@ fn is_same_existing_file(source: &Path, candidate: &Path) -> bool {
     }
 }
 
+fn live_probe_key(entry: &ImageEntry) -> Option<(PathBuf, u64, i128, u64)> {
+    if let Ok(m) = std::fs::metadata(&entry.path)
+        && let Some(mt) = crate::media::mtime_nanos(&m)
+    {
+        return Some((
+            entry.path.clone(),
+            m.len(),
+            mt,
+            crate::media::scanner::file_change_stamp(&m),
+        ));
+    }
+    match (entry.file_size, entry.mtime_ns) {
+        (Some(sz), Some(mt)) => Some((entry.path.clone(), sz, mt, 0)),
+        _ => None,
+    }
+}
+
 /// Builds a complete physical conversion plan from selected paths, reserving all batch inputs
 /// and outputs up front so siblings (e.g. an unselected JPEG partner) are never silently clobbered.
+fn cached_photo_inspection(entry: &ImageEntry) -> Option<String> {
+    use std::sync::{Mutex, OnceLock};
+    type Key = (PathBuf, u64, i128, u64);
+    static CACHE: OnceLock<Mutex<HashMap<Key, Option<String>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+    let key = live_probe_key(entry);
+    if let Some(ref k) = key
+        && let Some(hit) = cache.lock().unwrap().get(k).cloned()
+    {
+        return hit;
+    }
+    let reason = unsupported_photo_reason(entry);
+    if let Some(k) = key {
+        let mut guard = cache.lock().unwrap();
+        if guard.len() > 20_000 {
+            guard.clear();
+        }
+        guard.insert(k, reason.clone());
+    }
+    reason
+}
+
+fn cached_is_high_bit_depth(entry: &ImageEntry) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    type Key = (PathBuf, u64, i128, u64);
+    static CACHE: OnceLock<Mutex<HashMap<Key, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+    let key = live_probe_key(entry);
+    if let Some(ref k) = key
+        && let Some(&hit) = cache.lock().unwrap().get(k)
+    {
+        return hit;
+    }
+    let hbd = is_high_bit_depth_photo(&entry.path, &entry.format);
+    if let Some(k) = key {
+        let mut guard = cache.lock().unwrap();
+        if guard.len() > 20_000 {
+            guard.clear();
+        }
+        guard.insert(k, hbd);
+    }
+    hbd
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_plan(
     selected_paths: &[PathBuf],
@@ -173,7 +236,7 @@ pub fn build_plan(
         } else if !entry.video && !include_photos {
             skip_reason = Some("Photos excluded".into());
         } else if !entry.video {
-            if let Some(reason) = unsupported_photo_reason(entry) {
+            if let Some(reason) = cached_photo_inspection(entry) {
                 skip_reason = Some(reason);
             } else if output_cfg.skip_same_format && photo_cfg.format.matches_entry(entry) {
                 skip_reason = Some(format!("Already {}", photo_cfg.format.label()));
@@ -278,7 +341,10 @@ pub fn build_plan(
         mut skip_reason,
     } in preliminary
     {
-        let original_size = std::fs::metadata(&entry.path).map(|m| m.len()).unwrap_or(0);
+        let original_size = entry
+            .file_size
+            .or_else(|| std::fs::metadata(&entry.path).map(|m| m.len()).ok())
+            .unwrap_or(0);
         let stem = entry
             .path
             .file_stem()
@@ -350,9 +416,10 @@ pub fn build_plan(
                 plan.photo_count += 1;
                 if is_raw(&entry.format) {
                     plan.has_raw_inputs = true;
-                } else if (photo_cfg.format != PhotoFormat::Png
-                    || photo_cfg.resize_mode != ResizeMode::None)
-                    && is_high_bit_depth_photo(&entry.path, &entry.format)
+                } else if !plan.has_high_bit_depth_inputs
+                    && (photo_cfg.format != PhotoFormat::Png
+                        || photo_cfg.resize_mode != ResizeMode::None)
+                    && cached_is_high_bit_depth(entry)
                 {
                     plan.has_high_bit_depth_inputs = true;
                 }
@@ -430,8 +497,10 @@ mod tests {
             orientation: 1,
             video,
             date: None,
-            metadata: serde_json::json!({}),
+            metadata: std::sync::Arc::new(serde_json::json!({})),
             source: "test",
+            file_size: None,
+            mtime_ns: None,
         }
     }
 

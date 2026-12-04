@@ -7,7 +7,7 @@ use crate::devices::{
     filter::Filter, source_apps,
 };
 use chrono::{Datelike, Local};
-use slint::{ComponentHandle, Image, ModelRc, VecModel};
+use slint::{ComponentHandle, Image, Model, ModelRc, VecModel};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -191,14 +191,28 @@ impl BrowserState {
     }
 
     pub(super) fn trim_previews(&mut self) {
-        if self.previews.len() <= 240 {
+        self.evict_previews_if_over(240);
+    }
+
+    pub(super) fn evict_previews_if_over(&mut self, max: usize) {
+        if self.previews.len() <= max {
             return;
         }
         let keep: HashSet<String> = self
             .page_indices()
             .map(|index| self.items[index].uri.clone())
             .collect();
-        self.previews.retain(|uri, _| keep.contains(uri));
+        let evicted: Vec<String> = self
+            .previews
+            .keys()
+            .filter(|uri| !keep.contains(*uri))
+            .cloned()
+            .collect();
+        for uri in evicted {
+            self.previews.remove(&uri);
+            // Clear `attempted` for evicted successful previews so revisiting their page reloads them.
+            self.attempted.remove(&uri);
+        }
     }
 
     pub(super) fn selected_items(&self) -> Vec<Item> {
@@ -323,6 +337,30 @@ pub(super) fn update_source_apps(w: &AppWindow, state: &BrowserState, query: &st
         })
         .collect();
     w.set_import_source_app_options(ModelRc::new(VecModel::from(rows)));
+}
+
+/// Update a single tile's thumbnail in-place without rebuilding all page rows/widgets.
+pub(super) fn update_thumbnail_cell(w: &AppWindow, state: &BrowserState, uri: &str) {
+    let Some(pos) = state.page_indices().position(|i| state.items[i].uri == uri) else {
+        return;
+    };
+    let columns = (w.get_import_columns() as usize).max(1);
+    let r = pos / columns;
+    let c = pos % columns;
+    let rows_model = w.get_import_media_rows();
+    let Some(row) = rows_model.row_data(r) else {
+        return;
+    };
+    if let Some(mut cell) = row.items.row_data(c)
+        && cell.id.as_str() == uri
+    {
+        let preview = state.previews.get(uri).cloned();
+        let has_thumbnail = preview.is_some();
+        cell.has_thumbnail = has_thumbnail;
+        cell.preview_pending = !has_thumbnail && !state.attempted.contains(uri);
+        cell.thumbnail = preview.unwrap_or_default();
+        row.items.set_row_data(c, cell);
+    }
 }
 
 pub(super) fn render_grid(w: &AppWindow, state: &BrowserState) {

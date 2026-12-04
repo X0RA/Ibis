@@ -74,11 +74,15 @@ pub fn normalize(record: &mut Value) {
             (_, "Composite") => 7,
             _ => 8,
         };
-        let entry = selected
-            .entry(name.to_owned())
-            .or_insert((rank, value.clone()));
-        if rank < entry.0 {
-            *entry = (rank, value.clone());
+        match selected.entry(name.to_owned()) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert((rank, value.clone()));
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                if rank < slot.get().0 {
+                    slot.insert((rank, value.clone()));
+                }
+            }
         }
     }
     // Choose a complete width/height pair from the largest native image, so a
@@ -98,6 +102,25 @@ pub fn normalize(record: &mut Value) {
             ))
         })
         .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    // Drop redundant group-prefixed keys after resolving precedence, keeping only
+    // explicit group-scoped keys and multi-track video codec keys read downstream.
+    tags.retain(|key, _| {
+        let Some((_, suffix)) = key.split_once(':') else {
+            return true;
+        };
+        matches!(
+            key.as_str(),
+            "IFD0:Compression" | "SubIFD:Compression" | "XMP-xmp:Rating"
+        ) || matches!(
+            suffix,
+            "CompressorID"
+                | "CompressorName"
+                | "VideoCodecID"
+                | "VideoCodec"
+                | "VideoEncoding"
+                | "CodecID"
+        )
+    });
     for (name, (_, value)) in selected {
         tags.insert(name, value);
     }

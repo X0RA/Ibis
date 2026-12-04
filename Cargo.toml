@@ -64,7 +64,10 @@ opt-level = 1
 [profile.dev.package.i-slint-core]
 opt-level = 2
 
-[profile.dev.package.i-slint-renderer-software]
+[profile.dev.package.i-slint-renderer-femtovg]
+opt-level = 3
+
+[profile.dev.package.femtovg]
 opt-level = 3
 
 [profile.dev.package.parley]
@@ -76,8 +79,44 @@ opt-level = 2
 [profile.dev.package.harfrust]
 opt-level = 2
 
-# Photo decoding/resampling must be fast in the normal development binary too.
+# Photo decoding/resampling, metadata parsing, hashing and compression must be fast in dev too.
+[profile.dev.package.exiftool-rs]
+opt-level = 3
+
+[profile.dev.package.serde_json]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.png]
+opt-level = 3
+
+[profile.dev.package.fdeflate]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.crc32fast]
+opt-level = 3
+
 [profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.image-webp]
+opt-level = 3
+
+[profile.dev.package.jxl-oxide]
+opt-level = 3
+
+[profile.dev.package.jxl-render]
+opt-level = 3
+
+[profile.dev.package.jxl-vardct]
 opt-level = 3
 
 [profile.dev.package.zune-jpeg]
@@ -103,3 +142,7 @@ opt-level = 3
 
 [profile.dev.package.libwebp-sys]
 opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

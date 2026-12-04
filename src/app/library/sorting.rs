@@ -160,19 +160,18 @@ pub fn sort(entries: &mut [ImageEntry], column: Column, descending: bool) {
                         + i128::from(d.timestamp_subsec_nanos()),
                 )
             }),
-            Column::Modified => std::fs::metadata(&e.path)
-                .ok()?
-                .modified()
-                .ok()?
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or_else(
-                    |e| Some(Key::Integer(-(e.duration().as_nanos() as i128))),
-                    |d| Some(Key::Integer(d.as_nanos() as i128)),
-                ),
+            Column::Modified => e
+                .mtime_ns
+                .or_else(|| {
+                    let meta = std::fs::metadata(&e.path).ok()?;
+                    crate::media::mtime_nanos(&meta)
+                })
+                .map(Key::Integer),
             Column::Type => text(e.format.clone()),
-            Column::Size => std::fs::metadata(&e.path)
-                .ok()
-                .map(|m| Key::Integer(i128::from(m.len()))),
+            Column::Size => e
+                .file_size
+                .or_else(|| std::fs::metadata(&e.path).ok().map(|m| m.len()))
+                .map(|n| Key::Integer(i128::from(n))),
             Column::Folder => text(e.path.parent()?.to_string_lossy().into_owned()),
             Column::Resolution => {
                 let pixels = number(e, "ImageWidth")? * number(e, "ImageHeight")?;
@@ -216,6 +215,8 @@ mod tests {
             source,
             orientation: 1,
             video: false,
+            file_size: None,
+            mtime_ns: None,
         }
     }
     #[test]
@@ -301,10 +302,10 @@ mod tests {
         ] {
             let mut low_entry = entry("low", "JPEG", None, "Unknown");
             low_entry.video = true;
-            low_entry.metadata = serde_json::json!({tag:low});
+            low_entry.metadata = std::sync::Arc::new(serde_json::json!({tag:low}));
             let mut high_entry = low_entry.clone();
             high_entry.path = "high".into();
-            high_entry.metadata = serde_json::json!({tag:high});
+            high_entry.metadata = std::sync::Arc::new(serde_json::json!({tag:high}));
             let missing = entry("missing", "JPEG", None, "Unknown");
             for descending in [false, true] {
                 let mut entries = vec![missing.clone(), high_entry.clone(), low_entry.clone()];
@@ -318,7 +319,7 @@ mod tests {
         }
         let mut e = entry("bad", "JPEG", None, "Unknown");
         for invalid in ["NaN", "inf", "-5", "1/0", "unknown"] {
-            e.metadata = serde_json::json!({"ExposureTime":invalid});
+            e.metadata = std::sync::Arc::new(serde_json::json!({"ExposureTime":invalid}));
             assert!(number(&e, "ExposureTime").is_none());
         }
     }
@@ -326,11 +327,17 @@ mod tests {
     #[test]
     fn resolution_uses_pixel_count_and_lens_falls_back_to_available_tag() {
         let mut small = entry("small", "JPEG", None, "Unknown");
-        small.metadata =
-            serde_json::json!({"ImageWidth":4000,"ImageHeight":1000,"LensID":"A lens"});
+        small.metadata = std::sync::Arc::new(serde_json::json!({
+            "ImageWidth": 4000,
+            "ImageHeight": 1000,
+            "LensID": "A lens"
+        }));
         let mut large = entry("large", "JPEG", None, "Unknown");
-        large.metadata =
-            serde_json::json!({"ImageWidth":3000,"ImageHeight":2000,"LensModel":"Z lens"});
+        large.metadata = std::sync::Arc::new(serde_json::json!({
+            "ImageWidth": 3000,
+            "ImageHeight": 2000,
+            "LensModel": "Z lens"
+        }));
         let missing = entry("missing", "JPEG", None, "Unknown");
         for column in [Column::Resolution, Column::Lens] {
             for descending in [false, true] {

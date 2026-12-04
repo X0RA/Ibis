@@ -8,7 +8,7 @@ unsafe extern "C" {
         width: *mut u32,
         height: *mut u32,
     ) -> *mut c_void;
-    fn photo_jpeg_read(
+    fn photo_jpeg_read_rgba(
         decoder: *mut c_void,
         bytes: *const u8,
         length: usize,
@@ -60,11 +60,11 @@ pub(super) fn decode(
             .unwrap_or(1)
     };
     let (w, h) = (width.div_ceil(divisor), height.div_ceil(divisor));
-    let mut pixels = vec![0; w as usize * h as usize * 3];
+    let mut pixels = vec![0; w as usize * h as usize * 4];
     cancel.check()?;
-    // The output is exactly w*h*3 bytes and all buffers remain alive for this call.
+    // The output is exactly w*h*4 bytes (RGBA) and all buffers remain alive for this call.
     let code = unsafe {
-        photo_jpeg_read(
+        photo_jpeg_read_rgba(
             decoder.0,
             bytes.as_ptr(),
             bytes.len(),
@@ -78,14 +78,14 @@ pub(super) fn decode(
         return Ok(None);
     }
     cancel.check()?;
-    let image = image::RgbImage::from_raw(w, h, pixels).ok_or("Invalid JPEG pixels")?;
+    let image = RgbaImage::from_raw(w, h, pixels).ok_or("Invalid JPEG pixels")?;
     let (target_width, target_height) = if request.full {
         (width, height)
     } else {
         fit_dimensions(width, height, request.edge)
     };
     // Use original aspect ratio, not ceil-rounded scaled JPEG dimensions.
-    let mut image = resize_image(DynamicImage::ImageRgb8(image), target_width, target_height)?;
+    let mut image = resize_image(DynamicImage::ImageRgba8(image), target_width, target_height)?;
     image.apply_orientation(orientation);
     let profile = icc
         .as_deref()

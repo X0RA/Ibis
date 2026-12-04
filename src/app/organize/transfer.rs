@@ -194,12 +194,12 @@ pub(super) fn copy_macos_xattrs(_src: &Path, _dst: &Path) -> io::Result<()> {
 }
 
 pub(super) enum TransferOutcome {
-    Done { sha256: [u8; 32] },
+    Done { sha256: Option<[u8; 32]> },
     AlreadyExists,
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn rename_exclusive_same_fs(src: &Path, dst: &Path) -> io::Result<Option<bool>> {
+pub(crate) fn rename_exclusive_same_fs(src: &Path, dst: &Path) -> io::Result<Option<bool>> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let c_src = CString::new(src.as_os_str().as_bytes())
@@ -228,7 +228,7 @@ pub(super) fn rename_exclusive_same_fs(src: &Path, dst: &Path) -> io::Result<Opt
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn rename_exclusive_same_fs(src: &Path, dst: &Path) -> io::Result<Option<bool>> {
+pub(crate) fn rename_exclusive_same_fs(src: &Path, dst: &Path) -> io::Result<Option<bool>> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let c_src = CString::new(src.as_os_str().as_bytes())
@@ -266,7 +266,7 @@ pub(super) fn rename_exclusive_same_fs(src: &Path, dst: &Path) -> io::Result<Opt
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(super) fn rename_exclusive_same_fs(_src: &Path, _dst: &Path) -> io::Result<Option<bool>> {
+pub(crate) fn rename_exclusive_same_fs(_src: &Path, _dst: &Path) -> io::Result<Option<bool>> {
     Ok(None)
 }
 
@@ -319,7 +319,7 @@ pub(super) fn copy_file_no_clobber_inner(
     let src_identity = file_identity(&src_meta);
 
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; 1024 * 1024];
     let copy_res = (|| -> io::Result<()> {
         loop {
             let n = input.read(&mut buf)?;
@@ -329,7 +329,7 @@ pub(super) fn copy_file_no_clobber_inner(
             hasher.update(&buf[..n]);
             output.write_all(&buf[..n])?;
         }
-        output.sync_all()
+        Ok(())
     })();
     if let Err(err) = copy_res {
         drop(output);
@@ -353,6 +353,32 @@ pub(super) fn copy_file_no_clobber_inner(
         let _ = fs::remove_file(dst);
         return Err(err);
     }
+    // For destructive cross-volume moves (strict_metadata == true), flush destination bytes,
+    // applied metadata/xattrs, and parent directory entry to storage before unlinking source.
+    if strict_metadata {
+        let file_sync = fs::File::open(dst).and_then(|f| f.sync_all());
+        if let Err(err) = file_sync {
+            let _ = fs::remove_file(dst);
+            return Err(err);
+        }
+        #[cfg(unix)]
+        if let Some(parent) = dst.parent() {
+            let dir_sync = fs::File::open(parent).and_then(|dir| dir.sync_all());
+            if let Err(err) = dir_sync
+                && !matches!(
+                    err.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+                )
+                && !matches!(
+                    err.raw_os_error(),
+                    Some(libc::EINVAL | libc::EBADF | libc::EOPNOTSUPP)
+                )
+            {
+                let _ = fs::remove_file(dst);
+                return Err(err);
+            }
+        }
+    }
 
     let sha256: [u8; 32] = hasher.finalize().into();
     Ok(Some(CopiedFileInfo {
@@ -367,7 +393,7 @@ pub(super) fn copy_file_no_clobber(src: &Path, dst: &Path) -> io::Result<Transfe
     match copy_file_no_clobber_inner(src, dst, false)? {
         None => Ok(TransferOutcome::AlreadyExists),
         Some(info) => Ok(TransferOutcome::Done {
-            sha256: info.sha256,
+            sha256: Some(info.sha256),
         }),
     }
 }
@@ -407,7 +433,7 @@ pub(super) fn move_file_cross_volume_no_clobber(
     }
     fs::remove_file(src)?;
     Ok(TransferOutcome::Done {
-        sha256: info.sha256,
+        sha256: Some(info.sha256),
     })
 }
 
@@ -416,8 +442,7 @@ pub(super) fn move_file_no_clobber(src: &Path, dst: &Path) -> io::Result<Transfe
         if !moved {
             return Ok(TransferOutcome::AlreadyExists);
         }
-        let sha256 = file_sha256(dst)?;
-        return Ok(TransferOutcome::Done { sha256 });
+        return Ok(TransferOutcome::Done { sha256: None });
     }
     move_file_cross_volume_no_clobber(src, dst)
 }

@@ -165,18 +165,37 @@ impl DuplicateReport {
             .fold(0u64, u64::saturating_add)
     }
 
+    #[cfg(test)]
     pub fn rename_path(&mut self, source: &Path, target: &Path) {
-        if let Some(snap) = self.path_snapshots.remove(source) {
-            self.path_snapshots.insert(target.to_path_buf(), snap);
+        let mut map = HashMap::with_capacity(1);
+        map.insert(source.to_path_buf(), target.to_path_buf());
+        self.rename_paths(&map);
+    }
+
+    /// Single-pass batch rename so chained/swapped moves (`A -> B`, `B -> C`) never collide.
+    pub fn rename_paths(&mut self, moves: &HashMap<PathBuf, PathBuf>) {
+        if moves.is_empty() {
+            return;
+        }
+        let moved_snaps: Vec<_> = moves
+            .iter()
+            .filter_map(|(src, dst)| self.path_snapshots.remove(src).map(|v| (dst.clone(), v)))
+            .collect();
+        for (dst, v) in moved_snaps {
+            self.path_snapshots.insert(dst, v);
         }
         for group in &mut self.groups {
             for p in &mut group.paths {
-                if p.as_path() == source {
-                    *p = target.to_path_buf();
+                if let Some(target) = moves.get(p.as_path()) {
+                    *p = target.clone();
                 }
             }
-            if let Some(sz) = group.file_sizes.remove(source) {
-                group.file_sizes.insert(target.to_path_buf(), sz);
+            let moved_sizes: Vec<_> = moves
+                .iter()
+                .filter_map(|(src, dst)| group.file_sizes.remove(src).map(|v| (dst.clone(), v)))
+                .collect();
+            for (dst, v) in moved_sizes {
+                group.file_sizes.insert(dst, v);
             }
         }
     }
@@ -331,7 +350,7 @@ impl DuplicateReport {
 /// 3. Stream a full SHA-256 hash only for partial-hash collisions.
 pub fn scan_duplicates(
     paths: &[PathBuf],
-    is_cancelled: impl Fn() -> bool,
+    is_cancelled: impl Fn() -> bool + Sync,
     mut on_progress: impl FnMut(DuplicateProgress) + Send,
 ) -> DuplicateReport {
     let mut report = DuplicateReport {
@@ -394,7 +413,9 @@ pub fn scan_duplicates(
         return report;
     }
 
-    // Stage 2: Partial hash (first + middle + last 64 KiB)
+    // Stage 2: Partial hash (first + middle + last 64 KiB) in parallel.
+    // Files <= 192 KiB are read completely and hashed with ordinary SHA-256 directly so Stage 3
+    // never re-reads them.
     let partial_total = partial_candidates.len();
     on_progress(DuplicateProgress {
         stage: ScanStage::PartialHash,
@@ -402,75 +423,205 @@ pub fn scan_duplicates(
         total: partial_total,
     });
 
-    let mut partial_buf = vec![0u8; PARTIAL_CHUNK as usize];
-    let mut by_partial: HashMap<(u64, [u8; 32]), Vec<PathBuf>> = HashMap::new();
+    let mut by_partial: HashMap<(u64, [u8; 32], bool), Vec<PathBuf>> = HashMap::new();
+    let io_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, 4)
+        .min(partial_total.max(1));
 
-    for (idx, (size, path)) in partial_candidates.into_iter().enumerate() {
-        if is_cancelled() {
-            report.cancelled = true;
-            return report;
-        }
-        match partial_hash(&path, size, &mut partial_buf) {
-            Ok(digest) => {
-                by_partial.entry((size, digest)).or_default().push(path);
-            }
-            Err(err) => {
-                report.warnings.push(format!("{}: {err}", path.display()));
-            }
-        }
-        on_progress(DuplicateProgress {
-            stage: ScanStage::PartialHash,
-            completed: idx + 1,
-            total: partial_total,
-        });
-    }
-
-    let mut full_candidates: Vec<PathBuf> = Vec::new();
-    for ((_size, _digest), bucket) in by_partial {
-        if bucket.len() >= 2 {
-            full_candidates.extend(bucket);
-        }
-    }
-
-    if full_candidates.is_empty() {
-        return report;
-    }
-
-    // Stage 3: Full SHA-256 hash
-    let full_total = full_candidates.len();
-    on_progress(DuplicateProgress {
-        stage: ScanStage::FullHash,
-        completed: 0,
-        total: full_total,
-    });
-
-    let mut full_buf = vec![0u8; FULL_HASH_BUFFER];
-    let mut by_full: HashMap<(u64, [u8; 32]), Vec<PathBuf>> = HashMap::new();
-
-    for (idx, path) in full_candidates.into_iter().enumerate() {
-        if is_cancelled() {
-            report.cancelled = true;
-            return report;
-        }
-        match full_hash(&path, &mut full_buf, &is_cancelled) {
-            Ok(Some((size, digest))) => {
-                if size > 0 {
-                    by_full.entry((size, digest)).or_default().push(path);
-                }
-            }
-            Ok(None) => {
+    if io_workers <= 1 || partial_total < 8 {
+        let mut partial_buf = vec![0u8; PARTIAL_CHUNK as usize];
+        for (idx, (size, path)) in partial_candidates.into_iter().enumerate() {
+            if is_cancelled() {
                 report.cancelled = true;
                 return report;
             }
-            Err(err) => {
-                report.warnings.push(format!("{}: {err}", path.display()));
+            match partial_hash(&path, size, &mut partial_buf) {
+                Ok((digest, is_full)) => {
+                    by_partial
+                        .entry((size, digest, is_full))
+                        .or_default()
+                        .push(path);
+                }
+                Err(err) => {
+                    report.warnings.push(format!("{}: {err}", path.display()));
+                }
+            }
+            on_progress(DuplicateProgress {
+                stage: ScanStage::PartialHash,
+                completed: idx + 1,
+                total: partial_total,
+            });
+        }
+    } else {
+        let next_idx = AtomicUsize::new(0);
+        let done_count = AtomicUsize::new(0);
+        let cancelled_flag = AtomicBool::new(false);
+        type PartialHashResult = (u64, PathBuf, io::Result<([u8; 32], bool)>);
+        let results_mutex: Mutex<Vec<PartialHashResult>> =
+            Mutex::new(Vec::with_capacity(partial_total));
+        let progress_mutex = Mutex::new(&mut on_progress);
+        let cancel_ref = &is_cancelled;
+        std::thread::scope(|scope| {
+            for _ in 0..io_workers {
+                scope.spawn(|| {
+                    let mut buf = vec![0u8; PARTIAL_CHUNK as usize];
+                    loop {
+                        if cancelled_flag.load(Ordering::Relaxed) || cancel_ref() {
+                            cancelled_flag.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= partial_candidates.len() {
+                            break;
+                        }
+                        let (size, ref path) = partial_candidates[i];
+                        let res = partial_hash(path, size, &mut buf);
+                        results_mutex
+                            .lock()
+                            .unwrap()
+                            .push((size, path.clone(), res));
+                        let mut cb = progress_mutex.lock().unwrap();
+                        let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                        if done == partial_total || done.is_multiple_of(8) {
+                            cb(DuplicateProgress {
+                                stage: ScanStage::PartialHash,
+                                completed: done,
+                                total: partial_total,
+                            });
+                        }
+                    }
+                });
+            }
+        });
+        if cancelled_flag.load(Ordering::Relaxed) || is_cancelled() {
+            report.cancelled = true;
+            return report;
+        }
+        for (size, path, res) in results_mutex.into_inner().unwrap() {
+            match res {
+                Ok((digest, is_full)) => {
+                    by_partial
+                        .entry((size, digest, is_full))
+                        .or_default()
+                        .push(path);
+                }
+                Err(err) => {
+                    report.warnings.push(format!("{}: {err}", path.display()));
+                }
             }
         }
+    }
+
+    let mut by_full: HashMap<(u64, [u8; 32]), Vec<PathBuf>> = HashMap::new();
+    let mut full_candidates: Vec<PathBuf> = Vec::new();
+    for ((size, digest, is_full), bucket) in by_partial {
+        if bucket.len() >= 2 {
+            if is_full {
+                by_full.entry((size, digest)).or_default().extend(bucket);
+            } else {
+                full_candidates.extend(bucket);
+            }
+        }
+    }
+
+    if !full_candidates.is_empty() {
+        // Stage 3: Full SHA-256 hash in parallel for larger (>192 KiB) partial-hash collisions.
+        let full_total = full_candidates.len();
         on_progress(DuplicateProgress {
             stage: ScanStage::FullHash,
-            completed: idx + 1,
+            completed: 0,
             total: full_total,
         });
+
+        let full_workers = io_workers.min(full_total.max(1));
+        if full_workers <= 1 || full_total < 4 {
+            let mut full_buf = vec![0u8; FULL_HASH_BUFFER];
+            for (idx, path) in full_candidates.into_iter().enumerate() {
+                if is_cancelled() {
+                    report.cancelled = true;
+                    return report;
+                }
+                match full_hash(&path, &mut full_buf, &is_cancelled) {
+                    Ok(Some((size, digest))) => {
+                        if size > 0 {
+                            by_full.entry((size, digest)).or_default().push(path);
+                        }
+                    }
+                    Ok(None) => {
+                        report.cancelled = true;
+                        return report;
+                    }
+                    Err(err) => {
+                        report.warnings.push(format!("{}: {err}", path.display()));
+                    }
+                }
+                on_progress(DuplicateProgress {
+                    stage: ScanStage::FullHash,
+                    completed: idx + 1,
+                    total: full_total,
+                });
+            }
+        } else {
+            let next_idx = AtomicUsize::new(0);
+            let done_count = AtomicUsize::new(0);
+            let cancelled_flag = AtomicBool::new(false);
+            type FullHashResult = (PathBuf, io::Result<Option<(u64, [u8; 32])>>);
+            let results_mutex: Mutex<Vec<FullHashResult>> =
+                Mutex::new(Vec::with_capacity(full_total));
+            let progress_mutex = Mutex::new(&mut on_progress);
+            let cancel_ref = &is_cancelled;
+            std::thread::scope(|scope| {
+                for _ in 0..full_workers {
+                    scope.spawn(|| {
+                        let mut buf = vec![0u8; FULL_HASH_BUFFER];
+                        let check_cancel =
+                            || cancelled_flag.load(Ordering::Relaxed) || cancel_ref();
+                        loop {
+                            if check_cancel() {
+                                cancelled_flag.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if i >= full_candidates.len() {
+                                break;
+                            }
+                            let path = &full_candidates[i];
+                            let res = full_hash(path, &mut buf, &check_cancel);
+                            results_mutex.lock().unwrap().push((path.clone(), res));
+                            let mut cb = progress_mutex.lock().unwrap();
+                            let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                            cb(DuplicateProgress {
+                                stage: ScanStage::FullHash,
+                                completed: done,
+                                total: full_total,
+                            });
+                        }
+                    });
+                }
+            });
+            if cancelled_flag.load(Ordering::Relaxed) || is_cancelled() {
+                report.cancelled = true;
+                return report;
+            }
+            for (path, res) in results_mutex.into_inner().unwrap() {
+                match res {
+                    Ok(Some((size, digest))) => {
+                        if size > 0 {
+                            by_full.entry((size, digest)).or_default().push(path);
+                        }
+                    }
+                    Ok(None) => {
+                        report.cancelled = true;
+                        return report;
+                    }
+                    Err(err) => {
+                        report.warnings.push(format!("{}: {err}", path.display()));
+                    }
+                }
+            }
+        }
     }
 
     let mut groups: Vec<DuplicateGroup> = by_full
@@ -576,16 +727,30 @@ impl SimilarScanIndex {
         any
     }
 
-    pub fn rename_path(&mut self, source: &Path, target: &Path) {
-        if self.removed.remove(source) {
-            self.removed.insert(target.to_path_buf());
+    /// Single-pass batch rename so chained/swapped moves (`A -> B`, `B -> C`) never collide.
+    pub fn rename_paths(&mut self, moves: &HashMap<PathBuf, PathBuf>) {
+        if moves.is_empty() {
+            return;
         }
-        if self.stale.remove(source) {
-            self.stale.insert(target.to_path_buf());
+        let moved_removed: Vec<_> = moves
+            .iter()
+            .filter(|(src, _)| self.removed.remove(*src))
+            .map(|(_, dst)| dst.clone())
+            .collect();
+        for dst in moved_removed {
+            self.removed.insert(dst);
+        }
+        let moved_stale: Vec<_> = moves
+            .iter()
+            .filter(|(src, _)| self.stale.remove(*src))
+            .map(|(_, dst)| dst.clone())
+            .collect();
+        for dst in moved_stale {
+            self.stale.insert(dst);
         }
         for item in &mut self.items {
-            if item.path.as_path() == source {
-                item.path = target.to_path_buf();
+            if let Some(target) = moves.get(item.path.as_path()) {
+                item.path = target.clone();
             }
         }
     }
@@ -1141,24 +1306,26 @@ pub fn scan_similar(
         }
     }
 
-    // Load persistent signature cache on this background thread.
+    // Load persistent signature cache on this background thread and batch-preload all keys in one query.
     let mut disk_cache = PhashCache::load_default();
 
     let mut signatures: Vec<Option<ComputedSignature>> = vec![None; unique_entries.len()];
     let mut cache_keys: Vec<String> = Vec::with_capacity(unique_entries.len());
     for (i, e) in unique_entries.iter().enumerate() {
         let meta = &metas[i];
-        let key = PhashCache::key(
+        cache_keys.push(PhashCache::key(
             &e.path,
             meta.len(),
             meta.modified().ok(),
             e.orientation,
             e.video,
-        );
-        if let Some(cached) = disk_cache.get(&key) {
+        ));
+    }
+    disk_cache.preload(&cache_keys);
+    for (i, key) in cache_keys.iter().enumerate() {
+        if let Some(cached) = disk_cache.get(key) {
             signatures[i] = Some(cached);
         }
-        cache_keys.push(key);
     }
 
     // Propagate cached signatures across exact-duplicate buckets so we don't re-decode copies.
@@ -1212,7 +1379,8 @@ pub fn scan_similar(
         let worker_count = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(2)
-            .clamp(1, 4)
+            .saturating_sub(1)
+            .clamp(2, 8)
             .min(total);
 
         std::thread::scope(|scope| {
@@ -1508,24 +1676,87 @@ pub fn scan_similar(
         }
     }
 
-    // 4b. Distinct-hash visual comparisons (`1 <= dist <= MAX_SIMILAR_DISTANCE`).
-    for bi in 0..photo_buckets.len() {
-        if cancel_flag.load(Ordering::Relaxed) {
-            empty_report.cancelled = true;
-            return (empty_report, None);
-        }
-        let (ha, ref members_a) = photo_buckets[bi];
-        for (hb, members_b) in photo_buckets.iter().skip(bi + 1) {
-            let dist = (ha ^ *hb).count_ones();
-            if dist <= MAX_SIMILAR_DISTANCE {
-                let d8 = dist as u8;
-                for &a in members_a {
-                    for &b in members_b {
-                        if exact_group_of[a].is_some() && exact_group_of[a] == exact_group_of[b] {
-                            continue;
+    // 4b. Distinct-hash visual comparisons (`1 <= dist <= MAX_SIMILAR_DISTANCE`)
+    // over a contiguous `Vec<u64>` parallelized in bounded row stripes so peak memory
+    // stays O(STRIPE * bucket_count) and neighbor tie-breaking is 100% deterministic.
+    let bucket_count = photo_buckets.len();
+    if bucket_count >= 2 {
+        let hashes: Vec<u64> = photo_buckets.iter().map(|(h, _)| *h).collect();
+        let cmp_workers = if bucket_count >= 256 {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2)
+                .clamp(2, 8)
+        } else {
+            1
+        };
+        const STRIPE_ROWS: usize = 64;
+        for stripe_start in (0..bucket_count).step_by(STRIPE_ROWS) {
+            if cancel_flag.load(Ordering::Relaxed) {
+                empty_report.cancelled = true;
+                return (empty_report, None);
+            }
+            let stripe_end = (stripe_start + STRIPE_ROWS).min(bucket_count);
+            let stripe_len = stripe_end - stripe_start;
+            let mut row_matches: Vec<Vec<(usize, u8)>> = vec![Vec::new(); stripe_len];
+            if cmp_workers <= 1 {
+                for (local_i, matches_out) in row_matches.iter_mut().enumerate() {
+                    let bi = stripe_start + local_i;
+                    let ha = hashes[bi];
+                    for (offset, &hb) in hashes[bi + 1..].iter().enumerate() {
+                        let dist = (ha ^ hb).count_ones();
+                        if dist <= MAX_SIMILAR_DISTANCE {
+                            matches_out.push((bi + 1 + offset, dist as u8));
                         }
-                        push_bounded_neighbor(&mut per_node_neighbors[a], d8, d8, b);
-                        push_bounded_neighbor(&mut per_node_neighbors[b], d8, d8, a);
+                    }
+                }
+            } else {
+                let chunk_rows = stripe_len.div_ceil(cmp_workers).max(1);
+                std::thread::scope(|scope| {
+                    let hashes_ref = &hashes;
+                    let cancel_ref = &cancel_flag;
+                    for (chunk_idx, slice) in row_matches.chunks_mut(chunk_rows).enumerate() {
+                        let base_bi = stripe_start + chunk_idx * chunk_rows;
+                        scope.spawn(move || {
+                            for (offset_i, matches_out) in slice.iter_mut().enumerate() {
+                                if cancel_ref.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                let bi = base_bi + offset_i;
+                                let ha = hashes_ref[bi];
+                                for (offset, &hb) in hashes_ref[bi + 1..].iter().enumerate() {
+                                    let dist = (ha ^ hb).count_ones();
+                                    if dist <= MAX_SIMILAR_DISTANCE {
+                                        matches_out.push((bi + 1 + offset, dist as u8));
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+            if cancel_flag.load(Ordering::Relaxed) {
+                empty_report.cancelled = true;
+                return (empty_report, None);
+            }
+            for (local_i, matches) in row_matches.into_iter().enumerate() {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    empty_report.cancelled = true;
+                    return (empty_report, None);
+                }
+                let bi = stripe_start + local_i;
+                let members_a = &photo_buckets[bi].1;
+                for (bj, d8) in matches {
+                    let members_b = &photo_buckets[bj].1;
+                    for &a in members_a {
+                        for &b in members_b {
+                            if exact_group_of[a].is_some() && exact_group_of[a] == exact_group_of[b]
+                            {
+                                continue;
+                            }
+                            push_bounded_neighbor(&mut per_node_neighbors[a], d8, d8, b);
+                            push_bounded_neighbor(&mut per_node_neighbors[b], d8, d8, a);
+                        }
                     }
                 }
             }
@@ -1646,21 +1877,29 @@ fn push_bounded_neighbor(
     }
 }
 
-fn partial_hash(path: &Path, size: u64, buf: &mut [u8]) -> io::Result<[u8; 32]> {
+/// Returns `(digest, is_full_sha256)`. For files `<= 192 KiB`, computes the ordinary
+/// full SHA-256 directly so Stage 3 never re-reads the file.
+fn partial_hash(path: &Path, size: u64, buf: &mut [u8]) -> io::Result<([u8; 32], bool)> {
     let mut hasher = Sha256::new();
-    hasher.update(size.to_le_bytes());
     let mut file = File::open(path)?;
 
     if size <= PARTIAL_CHUNK * 3 {
+        let mut bytes_read = 0u64;
         loop {
             match file.read(buf) {
                 Ok(0) => break,
-                Ok(n) => hasher.update(&buf[..n]),
+                Ok(n) => {
+                    bytes_read = bytes_read.saturating_add(n as u64);
+                    hasher.update(&buf[..n]);
+                }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) => return Err(err),
             }
         }
+        let is_full = bytes_read == size && bytes_read > 0;
+        Ok((hasher.finalize().into(), is_full))
     } else {
+        hasher.update(size.to_le_bytes());
         let offsets = [
             0u64,
             (size / 2).saturating_sub(PARTIAL_CHUNK / 2),
@@ -1671,9 +1910,8 @@ fn partial_hash(path: &Path, size: u64, buf: &mut [u8]) -> io::Result<[u8; 32]> 
             file.read_exact(buf)?;
             hasher.update(&*buf);
         }
+        Ok((hasher.finalize().into(), false))
     }
-
-    Ok(hasher.finalize().into())
 }
 
 fn full_hash(
@@ -1825,12 +2063,14 @@ mod tests {
             } else {
                 None
             },
-            metadata,
+            metadata: Arc::new(metadata),
             source: if camera {
                 "EXIF capture date"
             } else {
                 "File modified date"
             },
+            file_size: None,
+            mtime_ns: None,
         }
     }
 

@@ -38,20 +38,35 @@ pub struct Filter {
     pub gps_only: bool,
     pub pair: bool,
 }
-impl Filter {
+/// Pre-normalized filter state compiled once per `project()` pass so filtering
+/// avoids repeating needle lowercasing, date parsing, and search tokenization per entry.
+pub struct CompiledFilter<'a> {
+    filter: &'a Filter,
+    camera_lower: Option<String>,
+    lens_lower: Option<String>,
+    format_trim: Option<&'a str>,
+    codec_lower: Option<String>,
+    from_date: Option<chrono::NaiveDate>,
+    to_date: Option<chrono::NaiveDate>,
+    pos_tokens: Vec<String>,
+    neg_tokens: Vec<String>,
+}
+
+impl<'a> CompiledFilter<'a> {
     pub fn matches(&self, e: &ImageEntry, edit: &Edit) -> bool {
-        let kind_ok = if !self.show_photos && !self.show_videos && !self.show_raw {
+        let f = self.filter;
+        let kind_ok = if !f.show_photos && !f.show_videos && !f.show_raw {
             true
         } else {
-            (self.show_photos && !e.video)
-                || (self.show_videos && e.video)
-                || (self.show_raw && is_raw(&e.format))
+            (f.show_photos && !e.video)
+                || (f.show_videos && e.video)
+                || (f.show_raw && is_raw(&e.format))
         };
         if !kind_ok {
             return false;
         }
 
-        let rejected_ok = match self.rejected_mode {
+        let rejected_ok = match f.rejected_mode {
             1 => !edit.rejected,
             2 => edit.rejected,
             _ => true,
@@ -60,89 +75,101 @@ impl Filter {
             return false;
         }
 
-        let rating_ok = match self.rating_mode {
+        let rating_ok = match f.rating_mode {
             2 => edit.rating == 0 && !edit.rejected,
-            1 if (1..=5).contains(&self.rating) => edit.rating == self.rating,
-            _ if (1..=5).contains(&self.rating) => edit.rating >= self.rating,
+            1 if (1..=5).contains(&f.rating) => edit.rating == f.rating,
+            _ if (1..=5).contains(&f.rating) => edit.rating >= f.rating,
             _ => true,
         };
         if !rating_ok {
             return false;
         }
 
-        if !self.camera.trim().is_empty() {
-            let needle = self.camera.trim().to_lowercase();
-            if camera_label(e).to_lowercase() != needle {
-                return false;
-            }
-        }
-
-        if !self.lens.trim().is_empty() {
-            let needle = self.lens.trim().to_lowercase();
-            if lens_label(e).to_lowercase() != needle {
-                return false;
-            }
-        }
-
-        if !self.format.trim().is_empty() && !e.format.eq_ignore_ascii_case(self.format.trim()) {
+        if let Some(ref needle) = self.camera_lower
+            && camera_label(e).to_lowercase() != *needle
+        {
             return false;
         }
 
-        if !self.codec.trim().is_empty() {
-            let needle = self.codec.trim().to_lowercase();
-            if codec_label(e).to_lowercase() != needle {
+        if let Some(ref needle) = self.lens_lower
+            && lens_label(e).to_lowercase() != *needle
+        {
+            return false;
+        }
+
+        if let Some(fmt) = self.format_trim
+            && !e.format.eq_ignore_ascii_case(fmt)
+        {
+            return false;
+        }
+
+        if let Some(ref needle) = self.codec_lower
+            && codec_label(e).to_lowercase() != *needle
+        {
+            return false;
+        }
+
+        if !f.from.is_empty() || !f.to.is_empty() {
+            let Some(date) = e.date else {
                 return false;
+            };
+            let local_day = date.with_timezone(&chrono::Local).date_naive();
+            if let Some(from) = self.from_date {
+                if local_day < from {
+                    return false;
+                }
+            } else if !f.from.is_empty() {
+                let d = local_day.format("%Y-%m-%d").to_string();
+                if d.as_str() < f.from.as_str() {
+                    return false;
+                }
+            }
+            if let Some(to) = self.to_date {
+                if local_day > to {
+                    return false;
+                }
+            } else if !f.to.is_empty() {
+                let d = local_day.format("%Y-%m-%d").to_string();
+                if d.as_str() > f.to.as_str() {
+                    return false;
+                }
             }
         }
 
-        if !self.from.is_empty() || !self.to.is_empty() {
-            if e.date.is_none() {
-                return false;
-            }
-            let date = e.date_label();
-            let day = &date[..date.len().min(10)];
-            if !self.from.is_empty() && day < self.from.as_str() {
-                return false;
-            }
-            if !self.to.is_empty() && day > self.to.as_str() {
-                return false;
-            }
-        }
-
-        if self.size_min.is_some() || self.size_max.is_some() {
+        if f.size_min.is_some() || f.size_max.is_some() {
             let Some(bytes) = file_size(e) else {
                 return false;
             };
-            if self.size_min.is_some_and(|min| bytes < min) {
+            if f.size_min.is_some_and(|min| bytes < min) {
                 return false;
             }
-            if self.size_max.is_some_and(|max| bytes > max) {
+            if f.size_max.is_some_and(|max| bytes > max) {
                 return false;
             }
         }
 
-        if let Some(target_w) = self.width_px {
+        if let Some(target_w) = f.width_px {
             let Some(w) = display_width(e) else {
                 return false;
             };
-            if !matches_dim_axis(w, self.width_op, target_w) {
+            if !matches_dim_axis(w, f.width_op, target_w) {
                 return false;
             }
         }
-        if let Some(target_h) = self.height_px {
+        if let Some(target_h) = f.height_px {
             let Some(h) = display_height(e) else {
                 return false;
             };
-            if !matches_dim_axis(h, self.height_op, target_h) {
+            if !matches_dim_axis(h, f.height_op, target_h) {
                 return false;
             }
         }
 
-        if self.orientation != 0 {
+        if f.orientation != 0 {
             let Some((w, h)) = dimensions(e) else {
                 return false;
             };
-            let orient_ok = match self.orientation {
+            let orient_ok = match f.orientation {
                 1 => w > h,
                 2 => h > w,
                 _ => true,
@@ -152,13 +179,11 @@ impl Filter {
             }
         }
 
-        if self.gps_only && !has_gps(e) {
+        if f.gps_only && !has_gps(e) {
             return false;
         }
 
-        let query = self.search.trim();
-        let has_exclude = iter_exclude_terms(&self.exclude).next().is_some();
-        if !query.is_empty() || has_exclude {
+        if !self.pos_tokens.is_empty() || !self.neg_tokens.is_empty() {
             let name = e
                 .path
                 .file_name()
@@ -176,42 +201,72 @@ impl Filter {
             let fmt = e.format.to_lowercase();
             let codec = codec_label(e).to_lowercase();
 
-            for token in query.split_whitespace() {
-                if let Some(neg) = token.strip_prefix('-')
-                    && !neg.is_empty()
-                    && !neg.starts_with('-')
-                {
-                    if neg == "." {
-                        continue;
-                    }
-                    let neg_lower = neg.to_lowercase();
-                    if entry_matches_exclude_term(
-                        &neg_lower, &name, &ext, &cam, &lens, &fmt, &codec,
-                    ) {
-                        return false;
-                    }
-                    continue;
-                }
-                let tok = token.to_lowercase();
-                if !(name.contains(&tok)
-                    || cam.contains(&tok)
-                    || lens.contains(&tok)
-                    || fmt.contains(&tok)
-                    || codec.contains(&tok))
+            for tok in &self.pos_tokens {
+                if !(name.contains(tok.as_str())
+                    || cam.contains(tok.as_str())
+                    || lens.contains(tok.as_str())
+                    || fmt.contains(tok.as_str())
+                    || codec.contains(tok.as_str()))
                 {
                     return false;
                 }
             }
-
-            for term in iter_exclude_terms(&self.exclude) {
-                let normalized = term.to_lowercase();
-                if entry_matches_exclude_term(&normalized, &name, &ext, &cam, &lens, &fmt, &codec) {
+            for neg in &self.neg_tokens {
+                if entry_matches_exclude_term(neg, &name, &ext, &cam, &lens, &fmt, &codec) {
                     return false;
                 }
             }
         }
 
         true
+    }
+}
+
+impl Filter {
+    pub fn compile(&self) -> CompiledFilter<'_> {
+        let camera_lower =
+            (!self.camera.trim().is_empty()).then(|| self.camera.trim().to_lowercase());
+        let lens_lower = (!self.lens.trim().is_empty()).then(|| self.lens.trim().to_lowercase());
+        let format_trim = (!self.format.trim().is_empty()).then(|| self.format.trim());
+        let codec_lower = (!self.codec.trim().is_empty()).then(|| self.codec.trim().to_lowercase());
+        let from_date = (!self.from.is_empty())
+            .then(|| chrono::NaiveDate::parse_from_str(&self.from, "%Y-%m-%d").ok())
+            .flatten();
+        let to_date = (!self.to.is_empty())
+            .then(|| chrono::NaiveDate::parse_from_str(&self.to, "%Y-%m-%d").ok())
+            .flatten();
+        let mut pos_tokens = Vec::new();
+        let mut neg_tokens = Vec::new();
+        for token in self.search.split_whitespace() {
+            if let Some(neg) = token.strip_prefix('-')
+                && !neg.is_empty()
+                && !neg.starts_with('-')
+            {
+                if neg != "." {
+                    neg_tokens.push(neg.to_lowercase());
+                }
+                continue;
+            }
+            pos_tokens.push(token.to_lowercase());
+        }
+        for term in iter_exclude_terms(&self.exclude) {
+            neg_tokens.push(term.to_lowercase());
+        }
+        CompiledFilter {
+            filter: self,
+            camera_lower,
+            lens_lower,
+            format_trim,
+            codec_lower,
+            from_date,
+            to_date,
+            pos_tokens,
+            neg_tokens,
+        }
+    }
+
+    pub fn matches(&self, e: &ImageEntry, edit: &Edit) -> bool {
+        self.compile().matches(e, edit)
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -545,10 +600,7 @@ pub(crate) fn sync_filter_badges(w: &AppWindow, s: &State) {
 }
 
 pub fn refresh_filter_options(w: &AppWindow, s: &mut State) {
-    let cameras = super::catalog::camera_options(&s.all);
-    let lenses = super::catalog::lens_options(&s.all);
-    let formats = super::catalog::format_options(&s.all);
-    let codecs = super::catalog::codec_options(&s.all);
+    let (cameras, lenses, formats, codecs) = super::catalog::all_filter_options(&s.all);
 
     let cam_idx = if s.filter.camera.is_empty() {
         0
@@ -1021,8 +1073,10 @@ mod filter_ui_tests {
             orientation: 1,
             video: false,
             date: None,
-            metadata: serde_json::json!({ "Model": camera }),
+            metadata: std::sync::Arc::new(serde_json::json!({ "Model": camera })),
             source: "EXIF",
+            file_size: None,
+            mtime_ns: None,
         };
 
         let png_file = make("screenshot_01.png", "PNG", "");

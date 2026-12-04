@@ -111,12 +111,29 @@ impl Pixels {
         if self.bits != 8 {
             return Err("Unsupported RAW output bit depth".into());
         }
-        let bytes = self.bytes()?.to_vec();
+        let src = self.bytes()?;
+        let pixel_count = self.width as usize * self.height as usize;
         match self.colors {
-            3 => image::RgbImage::from_raw(self.width, self.height, bytes)
-                .map(DynamicImage::ImageRgb8),
-            1 => image::GrayImage::from_raw(self.width, self.height, bytes)
-                .map(DynamicImage::ImageLuma8),
+            3 => {
+                if src.len() != pixel_count * 3 {
+                    return Err("Unsupported RAW pixel layout".into());
+                }
+                let mut rgba = Vec::with_capacity(pixel_count * 4);
+                for rgb in src.chunks_exact(3) {
+                    rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                }
+                RgbaImage::from_raw(self.width, self.height, rgba).map(DynamicImage::ImageRgba8)
+            }
+            1 => {
+                if src.len() != pixel_count {
+                    return Err("Unsupported RAW pixel layout".into());
+                }
+                let mut rgba = Vec::with_capacity(pixel_count * 4);
+                for &g in src {
+                    rgba.extend_from_slice(&[g, g, g, 255]);
+                }
+                RgbaImage::from_raw(self.width, self.height, rgba).map(DynamicImage::ImageRgba8)
+            }
             _ => None,
         }
         .ok_or("Unsupported RAW pixel layout".into())
@@ -186,8 +203,12 @@ impl RawDecoder {
         let mut pixels = Pixels::default();
         check(unsafe { photo_raw_develop(raw.ptr, &mut pixels) })?;
         cancel.check()?;
+        let img = pixels.image()?;
+        // Release LibRaw's native image buffer and handle before resizing / finishing.
+        drop(pixels);
+        drop(raw);
         let mut decoded = finish(
-            pixels.image()?,
+            img,
             Ok(None),
             request,
             cancel,

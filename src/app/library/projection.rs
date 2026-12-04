@@ -6,12 +6,118 @@ use crate::app::{
     AppWindow, DateMark, DetailRow, ImageRow, LibraryBand, PAGE_LIBRARY, State, duplicates,
 };
 use crate::media::{self, ImageEntry};
+use chrono::Datelike;
 use slint::{ComponentHandle, Model, VecModel};
 use std::{
-    path::PathBuf,
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex},
 };
+
+/// UI-thread true LRU of decoded `slint::Image` thumbnail handles.
+/// Avoids Slint's 5 MiB thread-local `load_from_path` cache cliff and eliminates
+/// all UI-thread disk I/O and PNG/JPEG decoding during grid rebuilds and scrolls.
+#[derive(Default)]
+struct ThumbImageCache {
+    map: HashMap<PathBuf, (slint::Image, u64)>,
+    clock: u64,
+}
+
+thread_local! {
+    static THUMB_IMAGES: RefCell<ThumbImageCache> = RefCell::new(ThumbImageCache::default());
+}
+
+pub(crate) fn thumb_cache_insert(path: &Path, image: slint::Image) {
+    THUMB_IMAGES.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        cache.clock = cache.clock.wrapping_add(1);
+        let tick = cache.clock;
+        cache.map.insert(path.to_path_buf(), (image, tick));
+    });
+}
+
+pub(crate) fn thumb_cache_get(path: &Path) -> Option<slint::Image> {
+    THUMB_IMAGES.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let tick = cache.clock.wrapping_add(1);
+        if let Some((img, last_used)) = cache.map.get_mut(path) {
+            *last_used = tick;
+            let cloned = img.clone();
+            cache.clock = tick;
+            Some(cloned)
+        } else {
+            None
+        }
+    })
+}
+
+pub(crate) fn thumb_cache_contains(path: &Path) -> bool {
+    THUMB_IMAGES.with(|cell| cell.borrow().map.contains_key(path))
+}
+
+pub(crate) fn thumb_cache_len() -> usize {
+    THUMB_IMAGES.with(|cell| cell.borrow().map.len())
+}
+
+pub(crate) fn thumb_cache_remove(path: &Path) {
+    THUMB_IMAGES.with(|cell| {
+        cell.borrow_mut().map.remove(path);
+    });
+}
+
+pub(crate) fn thumb_cache_rename_batch(moves: &[(PathBuf, PathBuf)]) {
+    if moves.is_empty() {
+        return;
+    }
+    THUMB_IMAGES.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let extracted: Vec<_> = moves
+            .iter()
+            .filter_map(|(src, dst)| cache.map.remove(src).map(|entry| (dst.clone(), entry)))
+            .collect();
+        for (dst, entry) in extracted {
+            cache.map.insert(dst, entry);
+        }
+    });
+}
+
+pub(crate) fn thumb_cache_clear() {
+    THUMB_IMAGES.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        cache.map.clear();
+    });
+}
+
+pub(crate) fn thumb_cache_retain(keep: &HashSet<PathBuf>) {
+    THUMB_IMAGES.with(|cell| {
+        cell.borrow_mut().map.retain(|p, _| keep.contains(p));
+    });
+}
+
+pub(crate) fn thumb_cache_evict(wanted: &HashSet<PathBuf>, target: usize) -> Vec<PathBuf> {
+    THUMB_IMAGES.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.map.len() <= target {
+            return Vec::new();
+        }
+        let need = cache.map.len() - target;
+        let mut candidates: Vec<(u64, PathBuf)> = cache
+            .map
+            .iter()
+            .filter(|(p, _)| !wanted.contains(*p))
+            .map(|(p, (_, tick))| (*tick, p.clone()))
+            .collect();
+        candidates.sort_unstable_by_key(|(tick, _)| *tick);
+        let mut removed = Vec::with_capacity(need.min(candidates.len()));
+        for (_, path) in candidates.into_iter().take(need) {
+            cache.map.remove(&path);
+            removed.push(path);
+        }
+        removed
+    })
+}
 
 pub fn project(w: &AppWindow, s: &mut State) {
     project_with_selection(w, s, None, None);
@@ -23,6 +129,7 @@ pub(crate) fn project_with_selection(
     preferred_path: Option<PathBuf>,
     fallback_index: Option<usize>,
 ) {
+    s.library_dirty = false;
     let selected = preferred_path.or_else(|| {
         usize::try_from(w.get_library_selection())
             .ok()
@@ -48,25 +155,23 @@ pub(crate) fn project_with_selection(
         let visible_paths: Vec<PathBuf> = s.entries.iter().map(|e| e.path.clone()).collect();
         s.selection.prune_to_visible(&visible_paths);
     } else {
-        let filtered: Vec<_> = s
+        let compiled = s.filter.compile();
+        let default_edit = Edit::default();
+        let filtered: Vec<&ImageEntry> = s
             .all
             .iter()
-            .filter(|e| {
-                s.filter
-                    .matches(e, s.edits.get(&e.path).unwrap_or(&Edit::default()))
-            })
-            .cloned()
+            .filter(|e| compiled.matches(e, s.edits.get(&e.path).unwrap_or(&default_edit)))
             .collect();
-        let visible = filtered
-            .iter()
-            .map(|e| &e.path)
-            .collect::<std::collections::HashSet<_>>();
+        let visible: HashSet<&Path> = filtered.iter().map(|e| e.path.as_path()).collect();
         s.entries = filtered
-            .iter()
+            .into_iter()
             .filter(|e| {
                 !s.filter.pair
                     || !media::decoder::is_raw(&e.format)
-                    || !s.pairs.get(&e.path).is_some_and(|p| visible.contains(p))
+                    || !s
+                        .pairs
+                        .get(&e.path)
+                        .is_some_and(|p| visible.contains(p.as_path()))
             })
             .cloned()
             .collect();
@@ -217,46 +322,64 @@ pub fn models(w: &AppWindow, s: &mut State) {
     } else {
         std::collections::HashMap::new()
     };
-    let mut counts = std::collections::HashMap::<String, i32>::new();
+    let group_mode = w.get_group_mode();
+    let entry_group_keys: Vec<GroupKey> = if s.duplicate_mode {
+        Vec::new()
+    } else {
+        s.entries.iter().map(|e| group_key(e, group_mode)).collect()
+    };
+    let mut counts = HashMap::<GroupKey, i32>::new();
     if !s.duplicate_mode {
-        for entry in &s.entries {
-            *counts.entry(group(entry, w.get_group_mode())).or_default() += 1;
+        for &gk in &entry_group_keys {
+            *counts.entry(gk).or_default() += 1;
         }
     }
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(s.entries.len());
     let mut bands = Vec::new();
     s.bands.clear();
     let mut y = 0.;
-    let mut previous = String::new();
+    let mut prev_dup_id: Option<usize> = None;
+    let mut prev_group_key: Option<GroupKey> = None;
     let mut i = 0;
+    let is_grid = w.get_grid();
+    let row_h = if is_grid { s.row_height.max(160.) } else { 44. };
+    let header_h = if is_grid { 42. } else { 36. };
     while i < s.entries.len() {
-        let (group_key, group_label, group_count) = if s.duplicate_mode {
-            dup_meta
+        let (label, group_count, active_dup_id, active_gk) = if s.duplicate_mode {
+            let (id, lbl, cnt) = dup_meta
                 .get(&s.entries[i].path)
-                .map(|(id, label, count, _, _)| (format!("dup-{id}"), label.clone(), *count))
-                .unwrap_or_else(|| (String::new(), String::new(), 0))
+                .map(|(id, label, count, _, _)| (*id, label.clone(), *count))
+                .unwrap_or_else(|| (usize::MAX, String::new(), 0));
+            let label = if prev_dup_id != Some(id) {
+                lbl
+            } else {
+                String::new()
+            };
+            prev_dup_id = Some(id);
+            (label, cnt, Some(id), None)
         } else {
-            let g = group(&s.entries[i], w.get_group_mode());
-            let c = counts.get(&g).copied().unwrap_or(0);
-            (g.clone(), g, c)
+            let gk = entry_group_keys[i];
+            let cnt = counts.get(&gk).copied().unwrap_or(0);
+            let label = if prev_group_key != Some(gk) {
+                group_label_from_key(gk, group_mode)
+            } else {
+                String::new()
+            };
+            prev_group_key = Some(gk);
+            (label, cnt, None, Some(gk))
         };
-        let label = if group_key != previous {
-            group_label
-        } else {
-            String::new()
-        };
-        previous = group_key.clone();
         let start = i;
         while i < s.entries.len() && i - start < columns {
-            let entry_key = if s.duplicate_mode {
-                dup_meta
+            let same_group = if s.duplicate_mode {
+                let id = dup_meta
                     .get(&s.entries[i].path)
-                    .map(|(id, _, _, _, _)| format!("dup-{id}"))
-                    .unwrap_or_default()
+                    .map(|(id, _, _, _, _)| *id)
+                    .unwrap_or(usize::MAX);
+                Some(id) == active_dup_id
             } else {
-                self::group(&s.entries[i], w.get_group_mode())
+                Some(entry_group_keys[i]) == active_gk
             };
-            if entry_key != group_key {
+            if !same_group {
                 break;
             }
             let e = &s.entries[i];
@@ -269,6 +392,10 @@ pub fn models(w: &AppWindow, s: &mut State) {
             } else {
                 (String::new(), String::new())
             };
+            let year_str = e
+                .date
+                .map(|d| format!("{:04}", d.with_timezone(&chrono::Local).year()))
+                .unwrap_or_default();
             rows.push(ImageRow {
                 path: e.path.to_string_lossy().as_ref().into(),
                 name: e
@@ -288,11 +415,7 @@ pub fn models(w: &AppWindow, s: &mut State) {
                 format: e.format.as_str().into(),
                 date: catalog::date_label(e).into(),
                 source: catalog::source_label(e).into(),
-                year: e
-                    .date
-                    .map(|_| e.date_label()[..4].to_string())
-                    .unwrap_or_default()
-                    .into(),
+                year: year_str.into(),
                 video: e.video,
                 raw: media::decoder::is_raw(&e.format),
                 duration: catalog::duration(e).into(),
@@ -305,25 +428,11 @@ pub fn models(w: &AppWindow, s: &mut State) {
                 checked: s.selection.is_selected(&e.path),
                 subtitle: subtitle.into(),
                 badge_text: badge_text.into(),
-                thumbnail: s
-                    .thumbs
-                    .get(&e.path)
-                    .and_then(|p| slint::Image::load_from_path(p).ok())
-                    .unwrap_or_default(),
+                thumbnail: thumb_cache_get(&e.path).unwrap_or_default(),
             });
             i += 1;
         }
-        let size = if w.get_grid() {
-            s.row_height.max(160.)
-        } else {
-            44.
-        } + if label.is_empty() {
-            0.
-        } else if w.get_grid() {
-            42.
-        } else {
-            36.
-        };
+        let size = row_h + if label.is_empty() { 0. } else { header_h };
         bands.push(LibraryBand {
             count: group_count,
             label: label.into(),
@@ -345,8 +454,12 @@ pub fn models(w: &AppWindow, s: &mut State) {
     w.set_filmstrip(Rc::new(VecModel::from(strip)).into());
     w.set_images(Rc::new(VecModel::from(rows)).into());
     w.set_bands(Rc::new(VecModel::from(bands)).into());
+    s.model_revision = s.model_revision.wrapping_add(1);
     s.visible_bands = None;
     update_visible_bands(w, s);
+    if !w.get_viewer_open() && w.get_active_page() == PAGE_LIBRARY {
+        request_visible(s);
+    }
     let marks = if s.duplicate_mode {
         Vec::new()
     } else {
@@ -453,22 +566,61 @@ pub fn models(w: &AppWindow, s: &mut State) {
         .into(),
     );
 }
-fn group(e: &ImageEntry, mode: i32) -> String {
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum GroupKey {
+    Flat,
+    Unknown,
+    Day(i32, u32, u32),
+    Month(i32, u32),
+    Year(i32),
+}
+
+fn group_key(e: &ImageEntry, mode: i32) -> GroupKey {
     if mode == 0 {
-        String::new()
-    } else if e.date.is_none() {
-        "Unknown date".into()
-    } else {
-        e.date
-            .unwrap()
-            .with_timezone(&chrono::Local)
-            .format(match mode {
-                2 => "%B %Y",
-                3 => "%Y",
-                _ => "%-d %B %Y",
-            })
-            .to_string()
+        return GroupKey::Flat;
     }
+    let Some(date) = e.date else {
+        return GroupKey::Unknown;
+    };
+    let local = date.with_timezone(&chrono::Local);
+    match mode {
+        2 => GroupKey::Month(local.year(), local.month()),
+        3 => GroupKey::Year(local.year()),
+        _ => GroupKey::Day(local.year(), local.month(), local.day()),
+    }
+}
+
+fn month_name(month: u32) -> &'static str {
+    match month {
+        1 => "January",
+        2 => "February",
+        3 => "March",
+        4 => "April",
+        5 => "May",
+        6 => "June",
+        7 => "July",
+        8 => "August",
+        9 => "September",
+        10 => "October",
+        11 => "November",
+        12 => "December",
+        _ => "",
+    }
+}
+
+fn group_label_from_key(key: GroupKey, _mode: i32) -> String {
+    match key {
+        GroupKey::Flat => String::new(),
+        GroupKey::Unknown => "Unknown date".into(),
+        GroupKey::Day(y, m, d) => format!("{d} {} {y}", month_name(m)),
+        GroupKey::Month(y, m) => format!("{} {y}", month_name(m)),
+        GroupKey::Year(y) => format!("{y}"),
+    }
+}
+
+#[cfg(test)]
+fn group(e: &ImageEntry, mode: i32) -> String {
+    group_label_from_key(group_key(e, mode), mode)
 }
 pub fn selection(w: &AppWindow, s: &mut State, e: &ImageEntry) {
     let edit = s.edits.get(&e.path).cloned().unwrap_or_default();
@@ -541,11 +693,7 @@ pub(crate) fn update_row(w: &AppWindow, s: &State, path: &std::path::Path) {
     let Some(mut row) = images.row_data(index) else {
         return;
     };
-    row.thumbnail = s
-        .thumbs
-        .get(path)
-        .and_then(|p| slint::Image::load_from_path(p).ok())
-        .unwrap_or_default();
+    row.thumbnail = thumb_cache_get(path).unwrap_or_default();
     if let Some(edit) = s.edits.get(path) {
         row.rotation = edit.rotation;
         row.rating = edit.rating;
@@ -562,6 +710,30 @@ pub(crate) fn update_row(w: &AppWindow, s: &State, path: &std::path::Path) {
     for i in 0..strip.row_count() {
         if strip.row_data(i).is_some_and(|e| e.index == index as i32) {
             strip.set_row_data(i, row.clone());
+        }
+    }
+}
+
+/// Fast in-place update of a single row's checkbox state (O(1) on non-shift clicks).
+pub(crate) fn sync_selection_single(w: &AppWindow, s: &State, path: &Path) {
+    w.set_select_mode(s.selection.active);
+    w.set_selected_count(s.selection.count() as i32);
+    let Some(&index) = s.positions.get(path) else {
+        return;
+    };
+    let images = w.get_images();
+    let checked = s.selection.is_selected(path);
+    if let Some(mut row) = images.row_data(index)
+        && row.checked != checked
+    {
+        row.checked = checked;
+        images.set_row_data(index, row.clone());
+        let bands = w.get_bands();
+        if let Some(band) = bands.row_data(row.band as usize)
+            && let Some(first) = band.cells.row_data(0)
+        {
+            let cell_idx = index.saturating_sub(first.index as usize);
+            band.cells.set_row_data(cell_idx, row);
         }
     }
 }
@@ -596,21 +768,67 @@ pub(crate) fn request(s: &mut State, start: usize, end: usize) {
         .take(end.saturating_sub(start).min(100))
         .map(|e| e.path.clone())
         .collect();
-    if let Some(tx) = &s.thumb_requests {
+    if let Some(queue) = &s.thumb_requests {
         let entries = s
             .entries
             .iter()
             .skip(start)
             .take(end.saturating_sub(start).min(100))
-            .filter(|e| {
-                !s.thumbs.get(&e.path).is_some_and(|p| p.exists())
-                    && !s.failed_thumbs.contains(&e.path)
-            })
+            .filter(|e| !thumb_cache_contains(&e.path) && !s.failed_thumbs.contains(&e.path))
             .cloned()
             .collect::<Vec<_>>();
-        if !entries.is_empty() {
-            let _ = tx.send((s.scan_id, entries));
+        queue.submit(s.scan_id, entries);
+    }
+}
+
+/// Fast in-place vertical reflow when only `row_height` changed (same column count),
+/// avoiding rebuilding all `ImageRow`s and `VecModel`s on every 1px window resize drag.
+fn reflow_band_heights(w: &AppWindow, s: &mut State) {
+    let is_grid = w.get_grid();
+    let row_h = if is_grid { s.row_height.max(160.) } else { 44. };
+    let header_h = if is_grid { 42. } else { 36. };
+    let bands_model = w.get_bands();
+    let mut y = 0.0f32;
+    for (idx, band_geom) in s.bands.iter_mut().enumerate() {
+        if let Some(mut band) = bands_model.row_data(idx) {
+            let size = row_h + if band.label.is_empty() { 0. } else { header_h };
+            band.offset = y;
+            band.size = size;
+            bands_model.set_row_data(idx, band);
+            band_geom.2 = y;
+            band_geom.3 = size;
+            y += size;
         }
+    }
+    if let Some(ref range) = s.visible_bands {
+        let visible_model = w.get_visible_bands();
+        for (vis_idx, band_idx) in range.clone().enumerate() {
+            if let Some(band) = bands_model.row_data(band_idx) {
+                visible_model.set_row_data(vis_idx, band);
+            }
+        }
+    }
+    let range_changed = update_visible_bands(w, s);
+    if range_changed && !w.get_viewer_open() && w.get_active_page() == PAGE_LIBRARY {
+        request_visible(s);
+    }
+    if !s.duplicate_mode {
+        let marks = date_marks(&s.entries, &s.bands, w.get_group_mode());
+        s.date_offsets = marks.iter().map(|mark| mark.offset).collect();
+        w.set_date_marks(Rc::new(VecModel::from(marks)).into());
+        update_date_cursor(w, s);
+    }
+}
+
+pub(crate) fn request_visible(s: &mut State) {
+    let range = s.visible_bands.clone().unwrap_or(0..0);
+    if let (Some(first), Some(last)) = (
+        s.bands.get(range.start),
+        range.end.checked_sub(1).and_then(|i| s.bands.get(i)),
+    ) {
+        let (start, end) = (first.0, last.1);
+        s.requested_revision = s.model_revision;
+        request(s, start, end);
     }
 }
 
@@ -639,14 +857,20 @@ pub(super) fn wire_layout_and_thumbnails(w: &AppWindow, state: &Arc<Mutex<State>
                 let mut s = s.lock().unwrap();
                 let columns = columns.max(1) as usize;
                 let height = height.clamp(44., 1000.);
-                if s.columns == columns && (s.row_height - height).abs() < 0.01 {
+                let columns_changed = s.columns != columns;
+                if !columns_changed && (s.row_height - height).abs() < 0.01 {
                     return;
                 }
                 s.columns = columns;
                 s.row_height = height;
-                models(&w, &mut s);
+                if columns_changed || s.bands.is_empty() {
+                    models(&w, &mut s);
+                } else {
+                    reflow_band_heights(&w, &mut s);
+                }
                 drop(s);
-                if !w.get_viewer_open()
+                if columns_changed
+                    && !w.get_viewer_open()
                     && w.get_active_page() == PAGE_LIBRARY
                     && w.get_duplicate_modal_phase() == 0
                     && !w.get_duplicate_trash_confirm_open()
@@ -669,14 +893,9 @@ pub(super) fn wire_layout_and_thumbnails(w: &AppWindow, state: &Arc<Mutex<State>
             let mut s = s.lock().unwrap();
             s.viewport_top = y.max(0.);
             s.viewport_height = h.max(1.);
-            update_visible_bands(&w, &mut s);
-            let range = s.visible_bands.clone().unwrap_or(0..0);
-            if let (Some(first), Some(last)) = (
-                s.bands.get(range.start),
-                range.end.checked_sub(1).and_then(|i| s.bands.get(i)),
-            ) {
-                let (start, end) = (first.0, last.1);
-                request(&mut s, start, end);
+            let range_changed = update_visible_bands(&w, &mut s);
+            if range_changed || s.requested_revision != s.model_revision || s.wanted.is_empty() {
+                request_visible(&mut s);
             }
         });
     }
@@ -713,19 +932,63 @@ fn visible_band_range(
     let end = bands.partition_point(|(_, _, y, _)| *y <= top + height + 200.);
     start..end.max(start)
 }
-fn update_visible_bands(w: &AppWindow, s: &mut State) {
+fn update_visible_bands(w: &AppWindow, s: &mut State) -> bool {
     update_date_cursor(w, s);
     let range = visible_band_range(&s.bands, s.viewport_top, s.viewport_height.max(1.));
     if s.visible_bands.as_ref() == Some(&range) {
-        return;
+        return false;
     }
     let bands = w.get_bands();
-    let visible = range
-        .clone()
-        .filter_map(|i| bands.row_data(i))
-        .collect::<Vec<_>>();
-    s.visible_bands = Some(range);
+    let prev = s.visible_bands.clone();
+    s.visible_bands = Some(range.clone());
+
+    // Mutate the existing VecModel incrementally when the visible window slides,
+    // so Slint keeps already-visible Thumbnail widgets alive instead of tearing them down.
+    let existing_model = w.get_visible_bands();
+    if let Some(prev_range) = prev
+        && let Some(vec_model) = existing_model
+            .as_any()
+            .downcast_ref::<VecModel<LibraryBand>>()
+        && prev_range.start < range.end
+        && range.start < prev_range.end
+    {
+        // Trim bands that scrolled off the bottom.
+        let mut cur_end = prev_range.end;
+        while cur_end > range.end {
+            cur_end -= 1;
+            let len = vec_model.row_count();
+            if len > 0 {
+                vec_model.remove(len - 1);
+            }
+        }
+        // Trim bands that scrolled off the top.
+        let mut cur_start = prev_range.start;
+        while cur_start < range.start {
+            cur_start += 1;
+            if vec_model.row_count() > 0 {
+                vec_model.remove(0);
+            }
+        }
+        // Prepend bands that entered at the top.
+        let mut insert_at = 0;
+        for idx in range.start..cur_start {
+            if let Some(band) = bands.row_data(idx) {
+                vec_model.insert(insert_at, band);
+                insert_at += 1;
+            }
+        }
+        // Append bands that entered at the bottom.
+        for idx in cur_end..range.end {
+            if let Some(band) = bands.row_data(idx) {
+                vec_model.push(band);
+            }
+        }
+        return true;
+    }
+
+    let visible = range.filter_map(|i| bands.row_data(i)).collect::<Vec<_>>();
     w.set_visible_bands(Rc::new(VecModel::from(visible)).into());
+    true
 }
 
 #[cfg(test)]
@@ -840,7 +1103,9 @@ mod date_rail_tests {
                     .with_timezone(&chrono::Utc)
             }),
             source: "EXIF capture date",
-            metadata: serde_json::Value::Null,
+            metadata: std::sync::Arc::new(serde_json::Value::Null),
+            file_size: None,
+            mtime_ns: None,
         }
     }
     #[test]

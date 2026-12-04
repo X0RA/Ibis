@@ -27,6 +27,13 @@ int photo_jpeg_read(void *decoder, const unsigned char *bytes, size_t length,
     return tjDecompress2(decoder, bytes, static_cast<unsigned long>(length), pixels,
                          static_cast<int>(width), 0, static_cast<int>(height), TJPF_RGB, 0);
 }
+int photo_jpeg_read_rgba(void *decoder, const unsigned char *bytes, size_t length,
+                         unsigned char *pixels, size_t capacity, unsigned width, unsigned height) {
+    if (!decoder || !pixels || !width || !height ||
+        uint64_t(width) * height * 4 != capacity) return -1;
+    return tjDecompress2(decoder, bytes, static_cast<unsigned long>(length), pixels,
+                         static_cast<int>(width), 0, static_cast<int>(height), TJPF_RGBA, 0);
+}
 void photo_jpeg_close(void *decoder) { tjDestroy(decoder); }
 
 // subsampling: 0 = 4:2:0, 1 = 4:2:2, 2 = 4:4:4
@@ -45,6 +52,25 @@ int photo_jpeg_encode(const unsigned char *rgb, unsigned width, unsigned height,
     unsigned long size = 0;
     int rc = tjCompress2(enc, rgb, static_cast<int>(width), 0, static_cast<int>(height),
                          TJPF_RGB, &buf, &size, samp, quality, flags);
+    tjDestroy(enc);
+    if (rc != 0 || !buf || size == 0) {
+        if (buf) tjFree(buf);
+        return -1;
+    }
+    *out_buf = buf;
+    *out_len = static_cast<size_t>(size);
+    return 0;
+}
+
+int photo_jpeg_encode_rgba(const unsigned char *rgba, unsigned width, unsigned height,
+                           int quality, unsigned char **out_buf, size_t *out_len) {
+    if (!rgba || width == 0 || height == 0 || !out_buf || !out_len) return -1;
+    tjhandle enc = tjInitCompress();
+    if (!enc) return -1;
+    unsigned char *buf = nullptr;
+    unsigned long size = 0;
+    int rc = tjCompress2(enc, rgba, static_cast<int>(width), 0, static_cast<int>(height),
+                         TJPF_RGBA, &buf, &size, TJSAMP_420, quality, TJFLAG_FASTDCT);
     tjDestroy(enc);
     if (rc != 0 || !buf || size == 0) {
         if (buf) tjFree(buf);

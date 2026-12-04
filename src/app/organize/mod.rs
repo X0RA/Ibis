@@ -3,6 +3,7 @@ mod transfer;
 pub mod ui;
 
 pub use plan::*;
+pub(crate) use transfer::rename_exclusive_same_fs;
 
 use crate::app::library::records::{
     self as catalog, migrate_ibis_records_in, remove_created_copy_records,
@@ -51,7 +52,8 @@ pub struct OrganizeUndoItem {
     pub target_size: u64,
     pub target_modified: Option<SystemTime>,
     pub target_identity: Option<(u64, u64)>,
-    pub target_sha256: [u8; 32],
+    pub target_sha256: Option<[u8; 32]>,
+    pub target_change_stamp: u64,
     pub created_edit_record: bool,
     pub created_added_record: bool,
     pub entry: ImageEntry,
@@ -329,7 +331,8 @@ fn run_organize_in<G>(
                 break;
             }
 
-            let mut completed_in_unit: Vec<(usize, [u8; 32])> = Vec::with_capacity(unit.len());
+            let mut completed_in_unit: Vec<(usize, Option<[u8; 32]>)> =
+                Vec::with_capacity(unit.len());
             let mut hit_collision = false;
             let mut unit_err: Option<(String, io::Error)> = None;
 
@@ -385,6 +388,10 @@ fn run_organize_in<G>(
                 let target_size = target_meta.as_ref().map(|m| m.len()).unwrap_or(0);
                 let target_modified = target_meta.as_ref().and_then(|m| m.modified().ok());
                 let target_identity = target_meta.as_ref().and_then(file_identity);
+                let target_change_stamp = target_meta
+                    .as_ref()
+                    .map(crate::media::scanner::file_change_stamp)
+                    .unwrap_or(0);
                 undo_items.push(OrganizeUndoItem {
                     source: src.clone(),
                     target: target.clone(),
@@ -392,6 +399,7 @@ fn run_organize_in<G>(
                     target_modified,
                     target_identity,
                     target_sha256: sha256,
+                    target_change_stamp,
                     created_edit_record: migrated.created_edit,
                     created_added_record: migrated.created_added,
                     entry: item.entry.clone(),
@@ -474,7 +482,20 @@ fn verify_undo_target(item: &OrganizeUndoItem) -> bool {
     {
         return false;
     }
-    file_sha256(&item.target).is_ok_and(|actual| actual == item.target_sha256)
+    if item.target_change_stamp != 0 {
+        if crate::media::scanner::file_change_stamp(&meta) == item.target_change_stamp {
+            return true;
+        }
+        // Harmless metadata/xattr edits change ctime without modifying file contents;
+        // if we recorded a content SHA-256, fall through to verify bytes directly.
+        if item.target_sha256.is_none() {
+            return false;
+        }
+    }
+    if let Some(expected_sha256) = item.target_sha256 {
+        return file_sha256(&item.target).is_ok_and(|actual| actual == expected_sha256);
+    }
+    true
 }
 
 pub fn undo_organize<G>(
@@ -601,8 +622,10 @@ mod tests {
             orientation,
             video,
             date,
-            metadata,
+            metadata: std::sync::Arc::new(metadata),
             source: "test",
+            file_size: None,
+            mtime_ns: None,
         }
     }
 

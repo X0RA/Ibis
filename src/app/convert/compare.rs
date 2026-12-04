@@ -27,8 +27,10 @@ pub struct CachedOriginal {
     pub local_rotation: i32,
     pub bake_rotation: bool,
     pub rgba: Arc<RgbaImage>,
+    pub orig_buf: SharedPixelBuffer<Rgba8Pixel>,
+    pub orig_label: String,
     pub orig_bytes: u64,
-    pub orig_dims: (u32, u32),
+    pub orig_mtime_ns: Option<i128>,
     pub format_label: String,
     pub decode_note: String,
 }
@@ -81,6 +83,21 @@ pub enum CompareMessage {
     },
 }
 
+struct PhotoCompareJob {
+    gen_id: u64,
+    entry: ImageEntry,
+    local_rotation: i32,
+    config: PhotoConfig,
+    preserve_metadata: bool,
+}
+
+#[derive(Default)]
+struct PhotoCompareSlot {
+    pending: Mutex<Option<PhotoCompareJob>>,
+    shutdown: AtomicBool,
+    wake: std::sync::Condvar,
+}
+
 pub struct CompareController {
     pub generation: Arc<AtomicU64>,
     pub cancel_flag: Arc<AtomicBool>,
@@ -88,6 +105,17 @@ pub struct CompareController {
     pub rx: mpsc::Receiver<CompareMessage>,
     pub cached_photo: Arc<Mutex<Option<CachedOriginal>>>,
     pub last_video_clip: Option<VideoClipState>,
+    photo_slot: Arc<PhotoCompareSlot>,
+}
+
+impl Drop for CompareController {
+    fn drop(&mut self) {
+        self.photo_slot.shutdown.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.photo_slot.pending.lock() {
+            *guard = None;
+        }
+        self.photo_slot.wake.notify_all();
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -101,15 +129,210 @@ pub struct VideoClipState {
 impl Default for CompareController {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
+        let generation = Arc::new(AtomicU64::new(0));
+        let cached_photo: Arc<Mutex<Option<CachedOriginal>>> = Arc::new(Mutex::new(None));
+        let photo_slot = Arc::new(PhotoCompareSlot::default());
+        {
+            let slot = photo_slot.clone();
+            let gen_worker = generation.clone();
+            let tx_worker = tx.clone();
+            let cache_worker = cached_photo.clone();
+            let _ = std::thread::Builder::new()
+                .name("ibis-photo-compare".into())
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let mut guard = slot.pending.lock().unwrap();
+                            while guard.is_none() && !slot.shutdown.load(Ordering::Acquire) {
+                                guard = slot.wake.wait(guard).unwrap();
+                            }
+                            if slot.shutdown.load(Ordering::Acquire) {
+                                break;
+                            }
+                            guard.take().unwrap()
+                        };
+                        execute_photo_compare(job, &gen_worker, &tx_worker, &cache_worker);
+                    }
+                });
+        }
         Self {
-            generation: Arc::new(AtomicU64::new(0)),
+            generation,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             tx,
             rx,
-            cached_photo: Arc::new(Mutex::new(None)),
+            cached_photo,
             last_video_clip: None,
+            photo_slot,
         }
     }
+}
+
+fn execute_photo_compare(
+    job: PhotoCompareJob,
+    generation: &Arc<AtomicU64>,
+    tx: &mpsc::Sender<CompareMessage>,
+    cache: &Arc<Mutex<Option<CachedOriginal>>>,
+) {
+    let PhotoCompareJob {
+        gen_id,
+        entry,
+        local_rotation,
+        config,
+        preserve_metadata,
+    } = job;
+    let cancel = Cancellation {
+        generation: generation.clone(),
+        id: gen_id,
+    };
+    if cancel.cancelled() {
+        return;
+    }
+    let live_meta = std::fs::metadata(&entry.path).ok();
+    let live_size = live_meta
+        .as_ref()
+        .map(|m| m.len())
+        .or(entry.file_size)
+        .unwrap_or(0);
+    let live_mtime = live_meta
+        .as_ref()
+        .and_then(crate::media::mtime_nanos)
+        .or(entry.mtime_ns);
+    let existing = cache.lock().unwrap().clone().filter(|c| {
+        c.path == entry.path
+            && c.orientation == entry.orientation
+            && c.local_rotation == local_rotation
+            && c.bake_rotation == config.bake_rotation
+            && c.orig_bytes == live_size
+            && c.orig_mtime_ns == live_mtime
+    });
+
+    let cached = match existing {
+        Some(c) => {
+            // Always publish the cached original for this generation so rapid setting
+            // changes can never leave the original pane blank if an earlier message dropped.
+            let _ = tx.send(CompareMessage::PhotoOriginalReady {
+                gen_id,
+                orig_buf: c.orig_buf.clone(),
+                orig_label: c.orig_label.clone(),
+            });
+            c
+        }
+        None => {
+            let orig_bytes = live_size;
+            match photo::decode_source_rgba(&entry, local_rotation, config.bake_rotation, &cancel) {
+                Ok((rgba, dims, note)) => {
+                    let rgba = Arc::new(rgba);
+                    let (orig_buf, preview_scaled) = rgba_to_slint_buffer(&rgba);
+                    let scale_suffix = if preview_scaled {
+                        " · preview scaled"
+                    } else {
+                        ""
+                    };
+                    let orig_label = format!(
+                        "Original · {} · {}×{} · {}{scale_suffix}",
+                        entry.format,
+                        dims.0,
+                        dims.1,
+                        format_bytes(orig_bytes)
+                    );
+                    let cached = CachedOriginal {
+                        path: entry.path.clone(),
+                        orientation: entry.orientation,
+                        local_rotation,
+                        bake_rotation: config.bake_rotation,
+                        rgba,
+                        orig_buf: orig_buf.clone(),
+                        orig_label: orig_label.clone(),
+                        orig_bytes,
+                        orig_mtime_ns: live_mtime,
+                        format_label: entry.format.clone(),
+                        decode_note: note,
+                    };
+                    *cache.lock().unwrap() = Some(cached.clone());
+                    let _ = tx.send(CompareMessage::PhotoOriginalReady {
+                        gen_id,
+                        orig_buf,
+                        orig_label,
+                    });
+                    cached
+                }
+                Err(err) => {
+                    if !cancel.cancelled() {
+                        let _ = tx.send(CompareMessage::Error {
+                            gen_id,
+                            message: err,
+                        });
+                    }
+                    return;
+                }
+            }
+        }
+    };
+
+    if cancel.cancelled() {
+        return;
+    }
+
+    let is_unrotated_jpeg = preserve_metadata
+        && cached.format_label.eq_ignore_ascii_case("JPEG")
+        && cached.orientation <= 1
+        && (!config.bake_rotation || local_rotation.rem_euclid(4) == 0);
+    let jpeg_src = is_unrotated_jpeg.then_some(cached.path.as_path());
+
+    let encoded =
+        match photo::encode_rgba(&cached.rgba, &config, preserve_metadata, jpeg_src, &cancel) {
+            Ok(enc) => enc,
+            Err(err) => {
+                if !cancel.cancelled() {
+                    let _ = tx.send(CompareMessage::Error {
+                        gen_id,
+                        message: err,
+                    });
+                }
+                return;
+            }
+        };
+
+    let conv_rgba = match photo::decode_encoded_bytes(&encoded.bytes, config.format, &cancel) {
+        Ok(img) => img,
+        Err(err) => {
+            if !cancel.cancelled() {
+                let _ = tx.send(CompareMessage::Error {
+                    gen_id,
+                    message: err,
+                });
+            }
+            return;
+        }
+    };
+
+    if cancel.cancelled() {
+        return;
+    }
+
+    let conv_bytes = encoded.bytes.len() as u64;
+    let (conv_buf, _) = rgba_to_slint_buffer(&conv_rgba);
+    let savings = format_savings(cached.orig_bytes, conv_bytes);
+    let conv_label = format!(
+        "{} · {}×{} · {} · {savings}",
+        config.format.label(),
+        encoded.width,
+        encoded.height,
+        format_bytes(conv_bytes)
+    );
+    let mut note = format!("Encoded in {} ms", encoded.elapsed_ms);
+    if encoded.lossless_jpeg_transcoded {
+        note.push_str(" · Bit-reversible JPEG recompression");
+    }
+    if !cached.decode_note.is_empty() {
+        note.push_str(&format!(" · {}", cached.decode_note));
+    }
+    let _ = tx.send(CompareMessage::PhotoConvertedReady {
+        gen_id,
+        conv_buf,
+        conv_label,
+        status_note: note,
+    });
 }
 
 impl CompareController {
@@ -131,7 +354,8 @@ impl CompareController {
         *self.cached_photo.lock().unwrap() = None;
     }
 
-    /// Loads (or reuses cached) original photo and runs a round-trip encode -> decode compare.
+    /// Loads (or reuses cached) original photo and runs a round-trip encode -> decode compare
+    /// on a single persistent worker with a replaceable pending slot.
     pub fn run_photo_compare(
         &mut self,
         entry: ImageEntry,
@@ -140,144 +364,15 @@ impl CompareController {
         preserve_metadata: bool,
     ) {
         let gen_id = self.cancel();
-        let generation = self.generation.clone();
-        let tx = self.tx.clone();
-        let cache = self.cached_photo.clone();
-
-        std::thread::spawn(move || {
-            let cancel = Cancellation {
-                generation: generation.clone(),
-                id: gen_id,
-            };
-            let existing = cache.lock().unwrap().clone().filter(|c| {
-                c.path == entry.path
-                    && c.local_rotation == local_rotation
-                    && c.bake_rotation == config.bake_rotation
-            });
-
-            let cached = match existing {
-                Some(c) => c,
-                None => {
-                    let orig_bytes = std::fs::metadata(&entry.path).map(|m| m.len()).unwrap_or(0);
-                    match photo::decode_source_rgba(
-                        &entry,
-                        local_rotation,
-                        config.bake_rotation,
-                        &cancel,
-                    ) {
-                        Ok((rgba, dims, note)) => {
-                            let cached = CachedOriginal {
-                                path: entry.path.clone(),
-                                orientation: entry.orientation,
-                                local_rotation,
-                                bake_rotation: config.bake_rotation,
-                                rgba: Arc::new(rgba),
-                                orig_bytes,
-                                orig_dims: dims,
-                                format_label: entry.format.clone(),
-                                decode_note: note,
-                            };
-                            *cache.lock().unwrap() = Some(cached.clone());
-                            let (orig_buf, preview_scaled) = rgba_to_slint_buffer(&cached.rgba);
-                            let scale_suffix = if preview_scaled {
-                                " · preview scaled"
-                            } else {
-                                ""
-                            };
-                            let orig_label = format!(
-                                "Original · {} · {}×{} · {}{scale_suffix}",
-                                cached.format_label,
-                                cached.orig_dims.0,
-                                cached.orig_dims.1,
-                                format_bytes(cached.orig_bytes)
-                            );
-                            let _ = tx.send(CompareMessage::PhotoOriginalReady {
-                                gen_id,
-                                orig_buf,
-                                orig_label,
-                            });
-                            cached
-                        }
-                        Err(err) => {
-                            if !cancel.cancelled() {
-                                let _ = tx.send(CompareMessage::Error {
-                                    gen_id,
-                                    message: err,
-                                });
-                            }
-                            return;
-                        }
-                    }
-                }
-            };
-
-            if cancel.cancelled() {
-                return;
-            }
-
-            let is_unrotated_jpeg = preserve_metadata
-                && cached.format_label.eq_ignore_ascii_case("JPEG")
-                && cached.orientation <= 1
-                && (!config.bake_rotation || local_rotation.rem_euclid(4) == 0);
-            let jpeg_src = is_unrotated_jpeg.then_some(cached.path.as_path());
-
-            let encoded = match photo::encode_rgba(
-                &cached.rgba,
-                &config,
-                preserve_metadata,
-                jpeg_src,
-                &cancel,
-            ) {
-                Ok(enc) => enc,
-                Err(err) => {
-                    if !cancel.cancelled() {
-                        let _ = tx.send(CompareMessage::Error {
-                            gen_id,
-                            message: err,
-                        });
-                    }
-                    return;
-                }
-            };
-
-            let conv_rgba =
-                match photo::decode_encoded_bytes(&encoded.bytes, config.format, &cancel) {
-                    Ok(img) => img,
-                    Err(err) => {
-                        if !cancel.cancelled() {
-                            let _ = tx.send(CompareMessage::Error {
-                                gen_id,
-                                message: err,
-                            });
-                        }
-                        return;
-                    }
-                };
-
-            let conv_bytes = encoded.bytes.len() as u64;
-            let (conv_buf, _) = rgba_to_slint_buffer(&conv_rgba);
-            let savings = format_savings(cached.orig_bytes, conv_bytes);
-            let conv_label = format!(
-                "{} · {}×{} · {} · {savings}",
-                config.format.label(),
-                encoded.width,
-                encoded.height,
-                format_bytes(conv_bytes)
-            );
-            let mut note = format!("Encoded in {} ms", encoded.elapsed_ms);
-            if encoded.lossless_jpeg_transcoded {
-                note.push_str(" · Bit-reversible JPEG recompression");
-            }
-            if !cached.decode_note.is_empty() {
-                note.push_str(&format!(" · {}", cached.decode_note));
-            }
-            let _ = tx.send(CompareMessage::PhotoConvertedReady {
-                gen_id,
-                conv_buf,
-                conv_label,
-                status_note: note,
-            });
+        let mut pending = self.photo_slot.pending.lock().unwrap();
+        *pending = Some(PhotoCompareJob {
+            gen_id,
+            entry,
+            local_rotation,
+            config,
+            preserve_metadata,
         });
+        self.photo_slot.wake.notify_one();
     }
 
     /// Loads only the original sample video frame & duration (fast, before encoding a clip).
@@ -504,7 +599,7 @@ impl CompareController {
         });
     }
 
-    /// Re-extracts only the aligned frame pair at a new offset inside the already-encoded test clip.
+    /// Re-extracts both aligned frames in parallel at a new offset inside the encoded test clip.
     pub fn scrub_video_frame(&mut self, inspect_offset: f64) {
         let Some(clip) = self.last_video_clip.clone() else {
             return;
@@ -514,11 +609,24 @@ impl CompareController {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let offset = inspect_offset.clamp(0.0, (clip.clip_len - 0.05).max(0.0));
-            let orig_frame = match video::extract_frame_rgba_cancellable(
-                &clip.source_path,
-                clip.clip_start + offset,
-                &cancel_flag,
-            ) {
+            let (orig_res, conv_res) = std::thread::scope(|scope| {
+                let cf1 = &cancel_flag;
+                let cf2 = &cancel_flag;
+                let src_path = &clip.source_path;
+                let clip_path = &clip.clip_path;
+                let orig_ts = clip.clip_start + offset;
+                let h1 = scope
+                    .spawn(move || video::extract_frame_rgba_cancellable(src_path, orig_ts, cf1));
+                let h2 = scope
+                    .spawn(move || video::extract_frame_rgba_cancellable(clip_path, offset, cf2));
+                (
+                    h1.join()
+                        .unwrap_or_else(|_| Err("Frame extract panicked".into())),
+                    h2.join()
+                        .unwrap_or_else(|_| Err("Frame extract panicked".into())),
+                )
+            });
+            let orig_frame = match orig_res {
                 Ok(f) => f,
                 Err(err) => {
                     if !cancel_flag.load(Ordering::Relaxed) {
@@ -530,11 +638,7 @@ impl CompareController {
                     return;
                 }
             };
-            let conv_frame = match video::extract_frame_rgba_cancellable(
-                &clip.clip_path,
-                offset,
-                &cancel_flag,
-            ) {
+            let conv_frame = match conv_res {
                 Ok(f) => f,
                 Err(err) => {
                     if !cancel_flag.load(Ordering::Relaxed) {

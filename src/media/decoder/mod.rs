@@ -5,14 +5,99 @@ mod raw;
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage, metadata::Orientation};
 use moxcms::{ColorProfile, DataColorSpace, Layout};
 use std::{
+    cell::RefCell,
     fs::File,
     io::{BufReader, Cursor, Read},
     path::Path,
+    ptr,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
+
+unsafe extern "C" {
+    fn photo_jxl_decode(
+        bytes: *const u8,
+        length: usize,
+        max_pixels: u64,
+        out_width: *mut u32,
+        out_height: *mut u32,
+        out_rgba: *mut *mut u8,
+        out_rgba_len: *mut usize,
+        out_icc: *mut *mut u8,
+        out_icc_len: *mut usize,
+    ) -> i32;
+    fn photo_jxl_free(buf: *mut u8);
+}
+
+thread_local! {
+    static RESIZER: RefCell<fast_image_resize::Resizer> =
+        RefCell::new(fast_image_resize::Resizer::new());
+}
+
+fn decode_jxl_native(
+    bytes: &[u8],
+    request: &DecodeRequest<'_>,
+    cancel: &Cancellation,
+) -> Result<Option<Decoded>> {
+    cancel.check()?;
+    let (mut w, mut h) = (0u32, 0u32);
+    let mut rgba_ptr: *mut u8 = ptr::null_mut();
+    let mut rgba_len: usize = 0;
+    let mut icc_ptr: *mut u8 = ptr::null_mut();
+    let mut icc_len: usize = 0;
+    let rc = unsafe {
+        photo_jxl_decode(
+            bytes.as_ptr(),
+            bytes.len(),
+            MAX_PIXELS,
+            &mut w,
+            &mut h,
+            &mut rgba_ptr,
+            &mut rgba_len,
+            &mut icc_ptr,
+            &mut icc_len,
+        )
+    };
+    if rc != 0 || rgba_ptr.is_null() || rgba_len == 0 {
+        if !rgba_ptr.is_null() {
+            unsafe { photo_jxl_free(rgba_ptr) };
+        }
+        if !icc_ptr.is_null() {
+            unsafe { photo_jxl_free(icc_ptr) };
+        }
+        return Ok(None);
+    }
+    let rgba = unsafe { std::slice::from_raw_parts(rgba_ptr, rgba_len) }.to_vec();
+    unsafe { photo_jxl_free(rgba_ptr) };
+    let icc = if !icc_ptr.is_null() && icc_len > 0 {
+        let slice = unsafe { std::slice::from_raw_parts(icc_ptr, icc_len) }.to_vec();
+        unsafe { photo_jxl_free(icc_ptr) };
+        Some(slice)
+    } else {
+        if !icc_ptr.is_null() {
+            unsafe { photo_jxl_free(icc_ptr) };
+        }
+        None
+    };
+    cancel.check()?;
+    let img = RgbaImage::from_raw(w, h, rgba).ok_or("Invalid JXL pixels")?;
+    let profile = icc
+        .as_deref()
+        .map(ColorProfile::new_from_slice)
+        .transpose()
+        .map_err(err);
+    let decoded = finish(
+        DynamicImage::ImageRgba8(img),
+        profile,
+        request,
+        cancel,
+        false,
+        "",
+    )?;
+    Ok(Some(decoded))
+}
 
 pub type Result<T> = std::result::Result<T, String>;
 pub const MAX_PIXELS: u64 = 120_000_000;
@@ -149,15 +234,19 @@ impl Decoder for RasterDecoder {
                 return Ok(result);
             }
         }
-        let file = BufReader::new(File::open(request.path).map_err(err)?);
         if matches!(request.format, "JXL" | "JXL Codestream") {
+            let bytes = read_bytes(request.path)?;
+            if let Some(result) = decode_jxl_native(&bytes, request, cancel)? {
+                return Ok(result);
+            }
             return decode_image(
-                jxl_oxide::integration::JxlDecoder::new(file).map_err(err)?,
+                jxl_oxide::integration::JxlDecoder::new(Cursor::new(bytes)).map_err(err)?,
                 request,
                 cancel,
                 true,
             );
         }
+        let file = BufReader::new(File::open(request.path).map_err(err)?);
         let reader = ImageReader::new(file).with_guessed_format().map_err(err)?;
         decode_image(reader.into_decoder().map_err(err)?, request, cancel, false)
     }
@@ -221,17 +310,25 @@ pub(super) fn finish(
     let img = resize_for_view(img, request)?;
     cancel.check()?;
     let mut notes = note.to_owned();
-    let pixels = match profile.and_then(|p| match p {
-        Some(profile) => convert_color(&img, &profile),
-        None => Ok(img.to_rgba8()),
-    }) {
-        Ok(pixels) => pixels,
+    let pixels = match profile {
+        Ok(Some(profile)) => match convert_color(&img, &profile) {
+            Ok(Some(pixels)) => pixels,
+            Ok(None) => img.into_rgba8(),
+            Err(error) => {
+                if !notes.is_empty() {
+                    notes.push_str(" · ");
+                }
+                notes.push_str(&format!("Colour profile unavailable: {error}"));
+                img.into_rgba8()
+            }
+        },
+        Ok(None) => img.into_rgba8(),
         Err(error) => {
             if !notes.is_empty() {
                 notes.push_str(" · ");
             }
             notes.push_str(&format!("Colour profile unavailable: {error}"));
-            img.to_rgba8()
+            img.into_rgba8()
         }
     };
     Ok(Decoded {
@@ -269,16 +366,32 @@ fn resize_image(img: DynamicImage, width: u32, height: u32) -> Result<DynamicIma
     let options = fast_image_resize::ResizeOptions::new().resize_alg(
         fast_image_resize::ResizeAlg::Convolution(fast_image_resize::FilterType::Bilinear),
     );
-    fast_image_resize::Resizer::new()
-        .resize(&img, &mut output, &options)
-        .map_err(err)?;
+    RESIZER.with(|resizer| {
+        resizer
+            .borrow_mut()
+            .resize(&img, &mut output, &options)
+            .map_err(err)
+    })?;
     Ok(output)
 }
 
-fn convert_color(img: &DynamicImage, profile: &ColorProfile) -> Result<RgbaImage> {
-    let (layout, input) = match profile.color_space {
-        DataColorSpace::Rgb => (Layout::Rgba, img.to_rgba8().into_raw()),
-        DataColorSpace::Gray => (Layout::GrayAlpha, img.to_luma_alpha8().into_raw()),
+fn is_cicp_srgb(profile: &ColorProfile) -> bool {
+    profile.cicp.is_some_and(|c| {
+        c.color_primaries == moxcms::CicpColorPrimaries::Bt709
+            && c.transfer_characteristics == moxcms::TransferCharacteristics::Srgb
+            && c.full_range
+    })
+}
+
+/// Returns `Ok(None)` when the profile is a no-op sRGB identity transform so callers can
+/// consume `img.into_rgba8()` directly without allocating a second buffer.
+fn convert_color(img: &DynamicImage, profile: &ColorProfile) -> Result<Option<RgbaImage>> {
+    if profile.color_space == DataColorSpace::Rgb && is_cicp_srgb(profile) {
+        return Ok(None);
+    }
+    let layout = match profile.color_space {
+        DataColorSpace::Rgb => Layout::Rgba,
+        DataColorSpace::Gray => Layout::GrayAlpha,
         _ => return Err("unsupported profile colour space".into()),
     };
     let transform = profile
@@ -289,10 +402,94 @@ fn convert_color(img: &DynamicImage, profile: &ColorProfile) -> Result<RgbaImage
             Default::default(),
         )
         .map_err(err)?;
+    if layout == Layout::Rgba {
+        // Probe both a 64-point shadow/mid/highlight RGB grid and a 16-step neutral ramp
+        // with exact 0-error equality so gamma-2.2/Rec.709 profiles are never misclassified
+        // as identity sRGB while genuine sRGB ICC profiles skip pixel transformation.
+        const STEPS: [u8; 4] = [0, 32, 128, 255];
+        const RAMP: [u8; 16] = [
+            0, 8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 240, 255,
+        ];
+        const PROBE_PIXELS: usize = 64 + 16;
+        let mut probe_in = [0u8; PROBE_PIXELS * 4];
+        let mut idx = 0;
+        for &r in &STEPS {
+            for &g in &STEPS {
+                for &b in &STEPS {
+                    probe_in[idx] = r;
+                    probe_in[idx + 1] = g;
+                    probe_in[idx + 2] = b;
+                    probe_in[idx + 3] = 255;
+                    idx += 4;
+                }
+            }
+        }
+        for &v in &RAMP {
+            probe_in[idx] = v;
+            probe_in[idx + 1] = v;
+            probe_in[idx + 2] = v;
+            probe_in[idx + 3] = 255;
+            idx += 4;
+        }
+        let mut probe_out = [0u8; PROBE_PIXELS * 4];
+        if transform.transform(&probe_in, &mut probe_out).is_ok() && probe_in == probe_out {
+            return Ok(None);
+        }
+    }
+    let owned_input;
+    let input: &[u8] = match (layout, img) {
+        (Layout::Rgba, DynamicImage::ImageRgba8(rgba)) => rgba.as_raw(),
+        (Layout::Rgba, _) => {
+            owned_input = img.to_rgba8().into_raw();
+            &owned_input
+        }
+        (Layout::GrayAlpha, DynamicImage::ImageLumaA8(la)) => la.as_raw(),
+        (Layout::GrayAlpha, _) => {
+            owned_input = img.to_luma_alpha8().into_raw();
+            &owned_input
+        }
+        _ => unreachable!(),
+    };
     let mut output = vec![0; img.width() as usize * img.height() as usize * 4];
-    transform.transform(&input, &mut output).map_err(err)?;
+    transform.transform(input, &mut output).map_err(err)?;
     RgbaImage::from_raw(img.width(), img.height(), output)
+        .map(Some)
         .ok_or_else(|| "Invalid colour output".into())
+}
+
+#[cfg(not(windows))]
+fn heif_lib() -> &'static libheif_rs::LibHeif {
+    static HEIF: std::sync::OnceLock<libheif_rs::LibHeif> = std::sync::OnceLock::new();
+    HEIF.get_or_init(libheif_rs::LibHeif::new)
+}
+
+fn heif_profile(handle: &libheif_rs::ImageHandle) -> Result<Option<ColorProfile>> {
+    let icc = handle.color_profile_raw();
+    let nclx = handle.color_profile_nclx();
+    if let Some(icc) = icc {
+        ColorProfile::new_from_slice(&icc.data)
+            .map(Some)
+            .map_err(err)
+    } else if let Some(nclx) = nclx {
+        let primaries =
+            moxcms::CicpColorPrimaries::try_from(nclx.color_primaries() as u8).map_err(err)?;
+        let transfer =
+            moxcms::TransferCharacteristics::try_from(nclx.transfer_characteristics() as u8)
+                .map_err(err)?;
+        // Validate before constructing: moxcms 0.8.1's update method
+        // returns false even on success, so its boolean is not a validity check.
+        moxcms::ColorPrimaries::try_from(primaries).map_err(err)?;
+        moxcms::ToneReprCurve::try_from(transfer).map_err(err)?;
+        let profile = ColorProfile::new_from_cicp(moxcms::CicpProfile {
+            color_primaries: primaries,
+            transfer_characteristics: transfer,
+            matrix_coefficients: moxcms::MatrixCoefficients::Identity,
+            full_range: true,
+        });
+        Ok(Some(profile))
+    } else {
+        Ok(None)
+    }
 }
 
 struct HeifDecoder;
@@ -301,46 +498,73 @@ impl Decoder for HeifDecoder {
         use libheif_rs::{ColorSpace, HeifContext, RgbChroma};
         let bytes = read_bytes(request.path)?;
         #[cfg(not(windows))]
-        let lib = libheif_rs::LibHeif::new();
+        let lib = heif_lib();
         #[cfg(windows)]
         let lib = crate::runtime::heif()?;
         let mut ctx = HeifContext::read_from_bytes(&bytes).map_err(err)?;
-        ctx.set_max_decoding_threads(2);
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(2)
+            .clamp(2, 4);
+        ctx.set_max_decoding_threads(threads);
         let handle = ctx.primary_image_handle().map_err(err)?;
-        check_size(handle.width(), handle.height())?;
-        let icc = handle.color_profile_raw();
-        let nclx = handle.color_profile_nclx();
-        let profile = if let Some(icc) = icc {
-            ColorProfile::new_from_slice(&icc.data)
-                .map(Some)
-                .map_err(err)
-        } else if let Some(nclx) = nclx {
-            (|| {
-                let primaries = moxcms::CicpColorPrimaries::try_from(nclx.color_primaries() as u8)
-                    .map_err(err)?;
-                let transfer = moxcms::TransferCharacteristics::try_from(
-                    nclx.transfer_characteristics() as u8,
-                )
-                .map_err(err)?;
-                // Validate before constructing: moxcms 0.8.1's update method
-                // returns false even on success, so its boolean is not a validity check.
-                moxcms::ColorPrimaries::try_from(primaries).map_err(err)?;
-                moxcms::ToneReprCurve::try_from(transfer).map_err(err)?;
-                let profile = ColorProfile::new_from_cicp(moxcms::CicpProfile {
-                    color_primaries: primaries,
-                    transfer_characteristics: transfer,
-                    matrix_coefficients: moxcms::MatrixCoefficients::Identity,
-                    full_range: true,
-                });
-                Ok(Some(profile))
-            })()
+        let primary_dims = (handle.width(), handle.height());
+        check_size(primary_dims.0, primary_dims.1)?;
+
+        // Fast-path: for bounded previews/thumbnails, decode an embedded HEIF thumbnail
+        // when one is at least the requested edge and matches the primary aspect ratio.
+        let mut thumb_handle = None;
+        if !request.full && request.edge > 0 {
+            let mut ids = [0u32; 4];
+            let count = handle.thumbnail_ids(&mut ids);
+            let primary_ratio = f64::from(primary_dims.0) / f64::from(primary_dims.1.max(1));
+            let mut best: Option<(u32, libheif_rs::ImageHandle)> = None;
+            for &id in &ids[..count] {
+                let Ok(th) = handle.thumbnail(id) else {
+                    continue;
+                };
+                let (tw, th_h) = (th.width(), th.height());
+                let max_edge = tw.max(th_h);
+                if max_edge < request.edge || tw == 0 || th_h == 0 {
+                    continue;
+                }
+                let ratio = f64::from(tw) / f64::from(th_h);
+                if (ratio - primary_ratio).abs() / primary_ratio.max(0.001) > 0.05 {
+                    continue;
+                }
+                if best
+                    .as_ref()
+                    .is_none_or(|(prev_edge, _)| max_edge < *prev_edge)
+                {
+                    best = Some((max_edge, th));
+                }
+            }
+            thumb_handle = best.map(|(_, h)| h);
+        }
+
+        let (decoded, profile) = if let Some(ref th) = thumb_handle {
+            match lib.decode(th, ColorSpace::Rgb(RgbChroma::Rgba), None) {
+                Ok(decoded) => {
+                    let profile = match heif_profile(th) {
+                        Ok(Some(p)) => Ok(Some(p)),
+                        Ok(None) | Err(_) => heif_profile(&handle),
+                    };
+                    (decoded, profile)
+                }
+                Err(_) => {
+                    // Corrupted embedded thumbnail: fall back cleanly to the primary image.
+                    let decoded = lib
+                        .decode(&handle, ColorSpace::Rgb(RgbChroma::Rgba), None)
+                        .map_err(err)?;
+                    (decoded, heif_profile(&handle))
+                }
+            }
         } else {
-            Ok(None)
+            let decoded = lib
+                .decode(&handle, ColorSpace::Rgb(RgbChroma::Rgba), None)
+                .map_err(err)?;
+            (decoded, heif_profile(&handle))
         };
-        // libheif applies the container's crop, rotation and mirroring. Do not apply EXIF again.
-        let decoded = lib
-            .decode(&handle, ColorSpace::Rgb(RgbChroma::Rgba), None)
-            .map_err(err)?;
         cancel.check()?;
         check_size(decoded.width(), decoded.height())?;
         let planes = decoded.planes();
@@ -348,26 +572,38 @@ impl Decoder for HeifDecoder {
             .interleaved
             .ok_or("HEIF decoder returned no pixels")?;
         let row = decoded.width() as usize * 4;
-        let mut data = Vec::with_capacity(row * decoded.height() as usize);
-        for y in 0..decoded.height() as usize {
-            let start = y * plane.stride;
-            data.extend_from_slice(
-                plane
-                    .data
-                    .get(start..start + row)
-                    .ok_or("Invalid HEIF stride")?,
-            );
-        }
+        let height = decoded.height() as usize;
+        let data = if plane.stride == row {
+            plane
+                .data
+                .get(..row * height)
+                .ok_or("Invalid HEIF stride")?
+                .to_vec()
+        } else {
+            let mut buf = Vec::with_capacity(row * height);
+            for y in 0..height {
+                let start = y * plane.stride;
+                buf.extend_from_slice(
+                    plane
+                        .data
+                        .get(start..start + row)
+                        .ok_or("Invalid HEIF stride")?,
+                );
+            }
+            buf
+        };
         let img = RgbaImage::from_raw(decoded.width(), decoded.height(), data)
             .ok_or("Invalid HEIF pixels")?;
-        finish(
+        let mut out = finish(
             DynamicImage::ImageRgba8(img),
             profile,
             request,
             cancel,
-            false,
+            thumb_handle.is_some(),
             "",
-        )
+        )?;
+        out.original = primary_dims;
+        Ok(out)
     }
 }
 
@@ -650,7 +886,9 @@ mod tests {
     fn icc_transform_preserves_srgb_and_alpha() {
         let img =
             DynamicImage::ImageRgba8(RgbaImage::from_pixel(3, 2, image::Rgba([110, 50, 220, 80])));
-        let result = convert_color(&img, &ColorProfile::new_srgb()).unwrap();
+        let result = convert_color(&img, &ColorProfile::new_srgb())
+            .unwrap()
+            .unwrap_or_else(|| img.to_rgba8());
         for pixel in result.pixels() {
             for (actual, expected) in pixel.0.into_iter().zip([110u8, 50, 220, 80]) {
                 assert!(actual.abs_diff(expected) <= 1, "{pixel:?}");

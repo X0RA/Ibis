@@ -33,12 +33,14 @@ pub fn lens_label(e: &ImageEntry) -> String {
 }
 
 pub fn file_size(e: &ImageEntry) -> Option<u64> {
-    e.metadata["FileSize"].as_u64().or_else(|| {
-        e.metadata["FileSize"]
-            .as_f64()
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .map(|v| v as u64)
-    })
+    e.file_size
+        .or_else(|| e.metadata["FileSize"].as_u64())
+        .or_else(|| {
+            e.metadata["FileSize"]
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| v as u64)
+        })
 }
 
 fn raw_dimension(e: &ImageEntry, key: &str) -> Option<u32> {
@@ -75,6 +77,47 @@ pub fn has_gps(e: &ImageEntry) -> bool {
     !e.metadata["GPSLatitude"].is_null() && !e.metadata["GPSLongitude"].is_null()
 }
 
+pub fn all_filter_options(
+    entries: &[ImageEntry],
+) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
+    let mut cameras = std::collections::BTreeSet::new();
+    let mut lenses = std::collections::BTreeSet::new();
+    let mut formats = std::collections::BTreeSet::new();
+    let mut codecs = std::collections::BTreeSet::new();
+    for e in entries {
+        let cam = camera_label(e);
+        if !cam.is_empty() {
+            cameras.insert(cam);
+        }
+        let lens = lens_label(e);
+        if !lens.is_empty() {
+            lenses.insert(lens);
+        }
+        let fmt = e.format.trim();
+        if !fmt.is_empty() {
+            formats.insert(fmt.to_string());
+        }
+        let codec = codec_label(e);
+        if !codec.is_empty() {
+            codecs.insert(codec);
+        }
+    }
+    let mut cam_out = Vec::with_capacity(cameras.len() + 1);
+    cam_out.push("All cameras".to_string());
+    cam_out.extend(cameras);
+    let mut lens_out = Vec::with_capacity(lenses.len() + 1);
+    lens_out.push("All lenses".to_string());
+    lens_out.extend(lenses);
+    let mut fmt_out = Vec::with_capacity(formats.len() + 1);
+    fmt_out.push("All formats".to_string());
+    fmt_out.extend(formats);
+    let mut codec_out = Vec::with_capacity(codecs.len() + 1);
+    codec_out.push("All codecs".to_string());
+    codec_out.extend(codecs);
+    (cam_out, lens_out, fmt_out, codec_out)
+}
+
+#[allow(dead_code)]
 pub fn camera_options(entries: &[ImageEntry]) -> Vec<String> {
     let mut set = std::collections::BTreeSet::new();
     for e in entries {
@@ -88,6 +131,7 @@ pub fn camera_options(entries: &[ImageEntry]) -> Vec<String> {
     out
 }
 
+#[allow(dead_code)]
 pub fn lens_options(entries: &[ImageEntry]) -> Vec<String> {
     let mut set = std::collections::BTreeSet::new();
     for e in entries {
@@ -105,6 +149,7 @@ pub fn codec_label(e: &ImageEntry) -> String {
     crate::media::metadata::codec_label(&e.metadata, &e.format, e.video)
 }
 
+#[allow(dead_code)]
 pub fn format_options(entries: &[ImageEntry]) -> Vec<String> {
     let mut set = std::collections::BTreeSet::new();
     for e in entries {
@@ -118,6 +163,7 @@ pub fn format_options(entries: &[ImageEntry]) -> Vec<String> {
     out
 }
 
+#[allow(dead_code)]
 pub fn codec_options(entries: &[ImageEntry]) -> Vec<String> {
     let mut set = std::collections::BTreeSet::new();
     for e in entries {
@@ -343,7 +389,9 @@ mod tests {
             video: false,
             date: None,
             source: "Unknown",
-            metadata: Value::Null,
+            metadata: std::sync::Arc::new(Value::Null),
+            file_size: None,
+            mtime_ns: None,
         }
     }
     #[test]
@@ -397,7 +445,7 @@ mod tests {
     #[test]
     fn type_camera_rating_and_rejection_filters_compose() {
         let mut entry = e("/a/shot.NEF", "NEF");
-        entry.metadata = json!({
+        entry.metadata = std::sync::Arc::new(json!({
             "Model": "Nikon D850",
             "LensModel": "35mm f/1.4",
             "FileSize": 25_000_000,
@@ -405,7 +453,7 @@ mod tests {
             "ImageHeight": 4000,
             "GPSLatitude": 35.68,
             "GPSLongitude": 139.76
-        });
+        }));
         let mut f = Filter {
             show_raw: true,
             camera: "Nikon D850".into(),
@@ -474,11 +522,15 @@ mod tests {
     #[test]
     fn camera_and_lens_dropdown_filters_match_exact_normalized_labels() {
         let mut r5 = e("/a/r5.CR3", "CR3");
-        r5.metadata = json!({"Make":"Canon", "Model":"Canon EOS R5", "LensModel":"RF 35mm f/1.8"});
+        r5.metadata = std::sync::Arc::new(
+            json!({"Make":"Canon", "Model":"Canon EOS R5", "LensModel":"RF 35mm f/1.8"}),
+        );
         let mut r5_ii = e("/a/r5ii.CR3", "CR3");
-        r5_ii.metadata = json!({"Make":"Canon", "Model":"Canon EOS R5 Mark II", "LensModel":"RF 35mm f/1.8 Macro"});
+        r5_ii.metadata = std::sync::Arc::new(
+            json!({"Make":"Canon", "Model":"Canon EOS R5 Mark II", "LensModel":"RF 35mm f/1.8 Macro"}),
+        );
         let mut fuji = e("/a/fuji.RAF", "RAF");
-        fuji.metadata = json!({"Make":"FUJIFILM", "Model":"X-S10"});
+        fuji.metadata = std::sync::Arc::new(json!({"Make":"FUJIFILM", "Model":"X-S10"}));
 
         let f_r5 = Filter {
             camera: "Canon EOS R5".into(),
@@ -512,8 +564,10 @@ mod tests {
     #[test]
     fn inspector_formats_metadata_and_missing_values() {
         let mut entry = e("/a/test.jpg", "JPEG");
-        entry.metadata = json!({"Make":"Nikon", "Model":"Nikon D850", "ImageWidth":8256,
-            "ImageHeight":5504, "FileSize":12400000, "FNumber":2.8, "ExposureTime":"1/250"});
+        entry.metadata = std::sync::Arc::new(
+            json!({"Make":"Nikon", "Model":"Nikon D850", "ImageWidth":8256,
+            "ImageHeight":5504, "FileSize":12400000, "FNumber":2.8, "ExposureTime":"1/250"}),
+        );
         let rows: std::collections::HashMap<_, _> = detail_rows(&entry).into_iter().collect();
         assert_eq!(rows["Camera"], "Nikon D850");
         assert_eq!(rows["Dimensions"], "8256 × 5504");
@@ -530,7 +584,7 @@ mod tests {
         let mut entry = e("/a/clip.mp4", "MP4");
         assert_eq!(duration(&entry), "");
         for (seconds, expected) in [(0., "0:00"), (59.8, "1:00"), (3661., "1:01:01"), (-1., "")] {
-            entry.metadata = json!({"Duration":seconds});
+            entry.metadata = std::sync::Arc::new(json!({"Duration":seconds}));
             assert_eq!(duration(&entry), expected);
         }
     }
@@ -555,10 +609,10 @@ mod tests {
         assert!(parse_px("abc", "Width").is_err());
 
         let mut hd = e("/a/hd.jpg", "JPEG");
-        hd.metadata = json!({"ImageWidth": 1920, "ImageHeight": 1080});
+        hd.metadata = std::sync::Arc::new(json!({"ImageWidth": 1920, "ImageHeight": 1080}));
         let mut rotated = e("/a/rot.jpg", "JPEG");
         rotated.orientation = 6; // swaps 1920x1080 -> 1080x1920 display
-        rotated.metadata = json!({"ImageWidth": 1920, "ImageHeight": 1080});
+        rotated.metadata = std::sync::Arc::new(json!({"ImageWidth": 1920, "ImageHeight": 1080}));
         let unknown = e("/a/unknown.jpg", "JPEG");
 
         // Exact both axes
@@ -608,7 +662,7 @@ mod tests {
 
         // Single-axis filter succeeds even when the other axis metadata is missing
         let mut width_only_entry = e("/a/w_only.jpg", "JPEG");
-        width_only_entry.metadata = json!({"ImageWidth": 1920});
+        width_only_entry.metadata = std::sync::Arc::new(json!({"ImageWidth": 1920}));
         let exact_w = Filter {
             width_op: 0,
             width_px: Some(1920),
@@ -618,7 +672,7 @@ mod tests {
 
         let mut rotated_height_only = e("/a/rot_h_only.jpg", "JPEG");
         rotated_height_only.orientation = 6; // raw ImageHeight maps to display width
-        rotated_height_only.metadata = json!({"ImageHeight": 1920});
+        rotated_height_only.metadata = std::sync::Arc::new(json!({"ImageHeight": 1920}));
         assert!(exact_w.matches(&rotated_height_only, &Edit::default()));
     }
 
@@ -626,28 +680,31 @@ mod tests {
     fn codec_filter_distinguishes_video_and_photo_codecs_beyond_extension() {
         let mut h264_mp4 = e("/a/clip1.mp4", "MP4");
         h264_mp4.video = true;
-        h264_mp4.metadata = json!({"CompressorID": "avc1"});
+        h264_mp4.metadata = std::sync::Arc::new(json!({"CompressorID": "avc1"}));
 
         let mut hevc_mp4 = e("/a/clip2.mp4", "MP4");
         hevc_mp4.video = true;
-        hevc_mp4.metadata = json!({"CompressorID": "hvc1"});
+        hevc_mp4.metadata = std::sync::Arc::new(json!({"CompressorID": "hvc1"}));
 
         let mut prores_mov = e("/a/clip3.mov", "MOV");
         prores_mov.video = true;
-        prores_mov.metadata =
-            json!({"CompressorID": "apch", "CompressorName": "Apple ProRes 422 HQ"});
+        prores_mov.metadata = std::sync::Arc::new(
+            json!({"CompressorID": "apch", "CompressorName": "Apple ProRes 422 HQ"}),
+        );
 
         let mut heic_photo = e("/a/photo.heic", "HEIC");
-        heic_photo.metadata = json!({"MajorBrand": "heic"});
+        heic_photo.metadata = std::sync::Arc::new(json!({"MajorBrand": "heic"}));
 
         let mut avif_photo = e("/a/photo.avif", "AVIF");
-        avif_photo.metadata = json!({"MajorBrand": "avif"});
+        avif_photo.metadata = std::sync::Arc::new(json!({"MajorBrand": "avif"}));
 
         let mut tiff_lzw = e("/a/scan.tiff", "TIFF");
-        tiff_lzw.metadata = json!({"IFD0:Compression": "LZW"});
+        tiff_lzw.metadata = std::sync::Arc::new(json!({"IFD0:Compression": "LZW"}));
 
         let mut cr3_raw = e("/a/raw.cr3", "CR3");
-        cr3_raw.metadata = json!({"IFD0:Compression": "JPEG (old-style)", "CompressorID": "CRAW"});
+        cr3_raw.metadata = std::sync::Arc::new(
+            json!({"IFD0:Compression": "JPEG (old-style)", "CompressorID": "CRAW"}),
+        );
 
         assert_eq!(codec_label(&h264_mp4), "H.264");
         assert_eq!(codec_label(&hevc_mp4), "HEVC (H.265)");

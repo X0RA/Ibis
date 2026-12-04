@@ -500,6 +500,50 @@ pub fn run_batch_in<G>(
         .unwrap_or(4)
         .max(1);
 
+    // Single batch-level cancellation bridge with Drop cleanup (stops cleanly even on panic).
+    struct CancelBridgeGuard {
+        done_pair: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for CancelBridgeGuard {
+        fn drop(&mut self) {
+            if let Some(handle) = self.handle.take() {
+                let (lock, cvar) = &*self.done_pair;
+                if let Ok(mut done) = lock.lock() {
+                    *done = true;
+                }
+                cvar.notify_all();
+                let _ = handle.join();
+            }
+        }
+    }
+    let batch_cancel_gen = Arc::new(AtomicU64::new(0));
+    let batch_done_pair = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let bridge_guard = CancelBridgeGuard {
+        done_pair: batch_done_pair.clone(),
+        handle: if !photo_items.is_empty() {
+            let cancel_flag = cancel.clone();
+            let gen_watcher = batch_cancel_gen.clone();
+            let done_pair = batch_done_pair.clone();
+            Some(std::thread::spawn(move || {
+                let (lock, cvar) = &*done_pair;
+                let mut done = lock.lock().unwrap();
+                while !*done {
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        gen_watcher.store(1, Ordering::Relaxed);
+                        break;
+                    }
+                    let (guard, _) = cvar
+                        .wait_timeout(done, std::time::Duration::from_millis(25))
+                        .unwrap();
+                    done = guard;
+                }
+            }))
+        } else {
+            None
+        },
+    };
+
     let process_one = |idx: usize, item: &PlannedConvertItem, encode_threads: usize| {
         if cancel.load(Ordering::Relaxed) {
             accum.lock().unwrap().cancelled = true;
@@ -658,6 +702,7 @@ pub fn run_batch_in<G>(
             output_cfg,
             encode_threads,
             &cancel,
+            &batch_cancel_gen,
             |frac, detail| {
                 let mut p = progress.lock().unwrap();
                 if let Some(slot) = p.active.iter_mut().find(|(i, _, _, _)| *i == idx) {
@@ -829,6 +874,7 @@ pub fn run_batch_in<G>(
     };
 
     run_phase(&photo_items, concurrency.photo_workers);
+    drop(bridge_guard);
     run_phase(&video_items, concurrency.video_workers);
 
     let mut a = accum.into_inner().unwrap();
@@ -877,6 +923,7 @@ fn encode_single_to_temp(
     output_cfg: &OutputConfig,
     encode_threads: usize,
     cancel: &Arc<AtomicBool>,
+    cancel_gen: &Arc<AtomicU64>,
     mut on_progress: impl FnMut(f32, String),
 ) -> Result<bool, String> {
     if item.entry.video {
@@ -922,36 +969,21 @@ fn encode_single_to_temp(
         }
         Ok(false)
     } else {
-        let gen_counter = Arc::new(AtomicU64::new(0));
-        let cancel_flag = cancel.clone();
-        let gen_watcher = gen_counter.clone();
-        let done = Arc::new(AtomicBool::new(false));
-        let done_watcher = done.clone();
-        // Bridge AtomicBool cancellation into decoder's generation Cancellation.
-        let bridge = std::thread::spawn(move || {
-            while !done_watcher.load(Ordering::Relaxed) {
-                if cancel_flag.load(Ordering::Relaxed) {
-                    gen_watcher.store(1, Ordering::Relaxed);
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-        });
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
         let dec_cancel = Cancellation {
-            generation: gen_counter,
+            generation: cancel_gen.clone(),
             id: 0,
         };
-        let encoded_res = photo::encode_entry_with_threads(
+        let encoded = photo::encode_entry_with_threads(
             &item.entry,
             item.edit.rotation,
             photo_cfg,
             output_cfg.preserve_metadata,
             encode_threads,
             &dec_cancel,
-        );
-        done.store(true, Ordering::Relaxed);
-        let _ = bridge.join();
-        let encoded = encoded_res?;
+        )?;
 
         write_temp_file_exclusive(tmp_path, &encoded.bytes)
             .map_err(|e| format!("Could not write temporary output: {e}"))?;
@@ -972,7 +1004,11 @@ fn encode_single_to_temp(
         } else {
             None
         };
-        photo::verify_encoded_photo(tmp_path, photo_cfg.format, expected_dims)?;
+        if output_cfg.mode.is_in_place() {
+            photo::verify_encoded_photo(tmp_path, photo_cfg.format, expected_dims)?;
+        } else {
+            photo::verify_encoded_photo_fast(tmp_path, photo_cfg.format, expected_dims)?;
+        }
         copy_file_permissions(&item.entry.path, tmp_path);
         if output_cfg.preserve_metadata {
             let _ = metadata::preserve_timestamps(&item.entry.path, tmp_path);
@@ -1099,20 +1135,7 @@ fn commit_temp_file(
 }
 
 fn reset_rotation_in(data_dir: &Path, path: &Path) {
-    let dest = data_dir.join(format!("{}.json", records::key(path)));
-    let Ok(bytes) = fs::read(&dest) else {
-        return;
-    };
-    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return;
-    };
-    if value.is_object() {
-        value["rotation"] = serde_json::json!(0);
-        let tmp = dest.with_extension(format!("{}.tmp", std::process::id()));
-        if fs::write(&tmp, value.to_string()).is_ok() {
-            let _ = fs::rename(tmp, dest);
-        }
-    }
+    records::reset_rotation_in(data_dir, path);
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1205,22 +1228,7 @@ pub fn undo_convert_in<G>(
                     migrate_ibis_records_in(data_dir, &item.target, &item.source, false);
                 }
                 if let Some(ref orig_edit) = item.original_edit {
-                    let dest = data_dir.join(format!("{}.json", records::key(&item.source)));
-                    let _ = fs::create_dir_all(data_dir);
-                    let mut value: serde_json::Value = fs::read(&dest)
-                        .ok()
-                        .and_then(|b| serde_json::from_slice(&b).ok())
-                        .unwrap_or_else(|| serde_json::json!({}));
-                    if !value.is_object() {
-                        value = serde_json::json!({});
-                    }
-                    value["rating"] = serde_json::json!(orig_edit.rating);
-                    value["rejected"] = serde_json::json!(orig_edit.rejected);
-                    value["rotation"] = serde_json::json!(orig_edit.rotation);
-                    let tmp = dest.with_extension(format!("{}.tmp", std::process::id()));
-                    if fs::write(&tmp, value.to_string()).is_ok() {
-                        let _ = fs::rename(tmp, dest);
-                    }
+                    records::restore_edit_in(data_dir, &item.source, orig_edit);
                 }
                 res.restored += 1;
                 res.removed_targets.push(item.target.clone());

@@ -18,12 +18,16 @@ impl IphoneIndex {
         path: &Path,
         is_cancelled: impl Fn() -> bool + Send + Sync + Clone + 'static,
     ) -> IoResult<Self> {
-        let assets = read_assets(path, is_cancelled.clone()).map_err(|error| {
+        let db = open_read_only(path, is_cancelled.clone()).map_err(|error| {
             format!(
                 "Cannot read iPhone hidden-status metadata: {error}. No media has been displayed. Return to Devices and try again."
             )
         })?;
-        let metadata = read_metadata(path, is_cancelled)?;
+        let (assets, metadata) = read_assets_and_metadata(&db, &is_cancelled).map_err(|error| {
+            format!(
+                "Cannot read iPhone hidden-status metadata: {error}. No media has been displayed. Return to Devices and try again."
+            )
+        })?;
         Ok(Self { assets, metadata })
     }
 
@@ -79,6 +83,7 @@ fn open_read_only(
     Ok(connection)
 }
 
+#[allow(dead_code)]
 pub fn read_assets(
     path: &Path,
     is_cancelled: impl Fn() -> bool + Send + Sync + Clone + 'static,
@@ -123,6 +128,7 @@ pub fn read_assets(
     Ok(assets)
 }
 
+#[allow(dead_code)]
 pub fn read_metadata(
     path: &Path,
     is_cancelled: impl Fn() -> bool + Send + Sync + Clone + 'static,
@@ -137,6 +143,143 @@ fn columns(db: &Connection, table: &str) -> rusqlite::Result<HashSet<String>> {
         .collect()
 }
 
+fn read_assets_and_metadata(
+    db: &Connection,
+    is_cancelled: &impl Fn() -> bool,
+) -> IoResult<(HashMap<String, Visibility>, HashMap<String, Metadata>)> {
+    let asset = columns(db, "ZASSET")?;
+    let additional = columns(db, "ZADDITIONALASSETATTRIBUTES")?;
+    let extended = columns(db, "ZEXTENDEDATTRIBUTES")?;
+    let mut joins = String::new();
+    let mut field = |cols: &HashSet<String>, table: &str, alias: &str, fk: &str, names: &[&str]| {
+        let joined = if asset.contains(fk) && cols.contains("Z_PK") {
+            joins.push_str(&format!(
+                " LEFT JOIN {table} {alias} ON {alias}.Z_PK=a.{fk}"
+            ));
+            true
+        } else if asset.contains("Z_PK") && cols.contains("ZASSET") {
+            joins.push_str(&format!(
+                " LEFT JOIN {table} {alias} ON {alias}.ZASSET=a.Z_PK"
+            ));
+            true
+        } else {
+            false
+        };
+        names
+            .iter()
+            .map(|name| {
+                if joined && cols.contains(*name) {
+                    format!("{alias}.{name}")
+                } else {
+                    "NULL".into()
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let extra = field(
+        &additional,
+        "ZADDITIONALASSETATTRIBUTES",
+        "b",
+        "ZADDITIONALATTRIBUTES",
+        &[
+            "ZIMPORTEDBY",
+            "ZIMPORTEDBYDISPLAYNAME",
+            "ZIMPORTEDBYBUNDLEIDENTIFIER",
+        ],
+    );
+    let camera = field(
+        &extended,
+        "ZEXTENDEDATTRIBUTES",
+        "e",
+        "ZEXTENDEDATTRIBUTES",
+        &["ZCAMERAMAKE", "ZCAMERAMODEL"],
+    );
+    let asset_field = |name: &str| {
+        if asset.contains(name) {
+            format!("a.{name}")
+        } else {
+            "NULL".into()
+        }
+    };
+    let sql = format!(
+        "SELECT a.ZDIRECTORY,a.ZFILENAME,a.ZHIDDEN,a.ZTRASHEDSTATE,{},{},{},{},{},{},{} FROM ZASSET a{}",
+        asset_field("ZKIND"),
+        asset_field("ZKINDSUBTYPE"),
+        extra[0],
+        extra[1],
+        extra[2],
+        camera[0],
+        camera[1],
+        joins
+    );
+    let mut query = db
+        .prepare(&sql)
+        .map_err(|error| format!("Could not prepare metadata query: {error:?}"))?;
+    let mut rows = query.query([])?;
+    let mut assets = HashMap::new();
+    let mut metadata_map = HashMap::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|error| format!("Could not read metadata rows: {error:?}"))?
+    {
+        if is_cancelled() {
+            return Err("Canceled".into());
+        }
+        let (Some(dir), Some(name)) = (
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, Option<String>>(1)?,
+        ) else {
+            continue;
+        };
+        let Some(path) = asset_path(&dir, &name) else {
+            continue;
+        };
+        let hidden: Option<i64> = row.get(2)?;
+        let trashed: Option<i64> = row.get(3)?;
+        let visibility = match (hidden, trashed) {
+            (Some(0), Some(0)) => Visibility::Normal,
+            (Some(1), Some(0)) => Visibility::Hidden,
+            _ => Visibility::Unknown,
+        };
+        assets
+            .entry(path.clone())
+            .and_modify(|old| {
+                if *old != visibility {
+                    *old = Visibility::Unknown;
+                }
+            })
+            .or_insert(visibility);
+
+        let text = |index| -> String {
+            row.get::<_, Option<String>>(index)
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        };
+        let metadata = classify(
+            row.get(4).ok().flatten(),
+            row.get(5).ok().flatten(),
+            row.get(6).ok().flatten(),
+            text(7),
+            text(8),
+            text(9),
+            text(10),
+        );
+        metadata_map
+            .entry(path)
+            .and_modify(|old| {
+                if *old != metadata {
+                    *old = Metadata::default();
+                }
+            })
+            .or_insert(metadata);
+    }
+    Ok((assets, metadata_map))
+}
+
+#[allow(dead_code)]
 fn read_metadata_connection(
     db: &Connection,
     is_cancelled: &impl Fn() -> bool,

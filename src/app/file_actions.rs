@@ -9,13 +9,74 @@ pub type TrashUndo = Vec<PathBuf>;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub fn trash_file(path: &Path) -> Result<TrashUndo, String> {
-    let before = trash::os_limited::list().map_err(|e| e.to_string())?;
+    let before: std::collections::HashSet<_> = trash::os_limited::list()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|item| item.id)
+        .collect();
     trash::delete(path).map_err(|e| e.to_string())?;
     let after = trash::os_limited::list().map_err(|e| e.to_string())?;
     Ok(after
         .into_iter()
-        .filter(|item| item.original_path() == path && !before.iter().any(|old| old.id == item.id))
+        .filter(|item| item.original_path() == path && !before.contains(&item.id))
         .collect())
+}
+
+/// Batch-trash multiple files while listing the OS Trash at most twice total (instead of 2*N).
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub fn trash_files(paths: &[PathBuf]) -> Vec<(PathBuf, Result<TrashUndo, String>)> {
+    use std::collections::{HashMap, HashSet};
+    if paths.len() <= 1 {
+        return paths.iter().map(|p| (p.clone(), trash_file(p))).collect();
+    }
+    let before: HashSet<_> = match trash::os_limited::list() {
+        Ok(list) => list.into_iter().map(|item| item.id).collect(),
+        Err(err) => {
+            let msg = err.to_string();
+            return paths
+                .iter()
+                .map(|p| (p.clone(), Err(msg.clone())))
+                .collect();
+        }
+    };
+    let mut delete_results: Vec<(PathBuf, Result<(), String>)> = Vec::with_capacity(paths.len());
+    for path in paths {
+        delete_results.push((path.clone(), trash::delete(path).map_err(|e| e.to_string())));
+    }
+    let after = match trash::os_limited::list() {
+        Ok(list) => list,
+        Err(err) => {
+            let msg = err.to_string();
+            return delete_results
+                .into_iter()
+                .map(|(p, r)| (p, r.and_then(|()| Err(msg.clone()))))
+                .collect();
+        }
+    };
+    let mut by_original: HashMap<PathBuf, Vec<trash::TrashItem>> = HashMap::new();
+    for item in after {
+        if !before.contains(&item.id) {
+            by_original
+                .entry(item.original_path())
+                .or_default()
+                .push(item);
+        }
+    }
+    delete_results
+        .into_iter()
+        .map(|(path, res)| match res {
+            Ok(()) => {
+                let items = by_original.remove(&path).unwrap_or_default();
+                (path, Ok(items))
+            }
+            Err(err) => (path, Err(err)),
+        })
+        .collect()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn trash_files(paths: &[PathBuf]) -> Vec<(PathBuf, Result<TrashUndo, String>)> {
+    paths.iter().map(|p| (p.clone(), trash_file(p))).collect()
 }
 #[cfg(target_os = "macos")]
 fn path_to_nsurl(
@@ -117,13 +178,19 @@ pub fn move_file(source: &Path, folder: &Path) -> Result<PathBuf, String> {
     if source == target {
         return Err("Source and destination are the same".into());
     }
+    match crate::app::organize::rename_exclusive_same_fs(source, &target) {
+        Ok(Some(true)) => return Ok(target),
+        Ok(Some(false)) => return Err("Destination file already exists".into()),
+        Ok(None) => {}
+        Err(err) => return Err(err.to_string()),
+    }
     let mut input = std::fs::File::open(source).map_err(|e| e.to_string())?;
     let mut output = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&target)
         .map_err(|e| e.to_string())?;
-    if let Err(error) = std::io::copy(&mut input, &mut output).and_then(|_| output.sync_all()) {
+    if let Err(error) = std::io::copy(&mut input, &mut output) {
         let _ = std::fs::remove_file(&target);
         return Err(error.to_string());
     }
@@ -138,7 +205,29 @@ pub fn move_file(source: &Path, folder: &Path) -> Result<PathBuf, String> {
     if let Ok(time) = metadata.accessed() {
         times = times.set_accessed(time);
     }
-    output.set_times(times).map_err(|e| e.to_string())?;
+    if let Err(error) = output.set_times(times).and_then(|()| output.sync_all()) {
+        drop(output);
+        let _ = std::fs::remove_file(&target);
+        return Err(error.to_string());
+    }
+    drop(output);
+    #[cfg(unix)]
+    {
+        let dir_sync = std::fs::File::open(folder).and_then(|dir| dir.sync_all());
+        if let Err(err) = dir_sync
+            && !matches!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+            )
+            && !matches!(
+                err.raw_os_error(),
+                Some(libc::EINVAL | libc::EBADF | libc::EOPNOTSUPP)
+            )
+        {
+            let _ = std::fs::remove_file(&target);
+            return Err(err.to_string());
+        }
+    }
     std::fs::remove_file(source).map_err(|e| e.to_string())?;
     Ok(target)
 }

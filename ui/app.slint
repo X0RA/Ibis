@@ -162,7 +162,16 @@ export component AppWindow inherits Window {
     in-out property <string> action-status;
     in-out property <int> notice-id;
     callback filmstrip-capacity(int);
-    changed width => { root.filmstrip-capacity(max(1, floor((root.width - 32px) / 64px))); }
+    changed width => {
+        if root.viewer-open {
+            root.filmstrip-capacity(max(1, floor((root.width - 32px) / 64px)));
+        }
+    }
+    changed viewer-open => {
+        if root.viewer-open {
+            root.filmstrip-capacity(max(1, floor((root.width - 32px) / 64px)));
+        }
+    }
     callback action(string);
     callback set-rating(int);
     callback apply-filter();
