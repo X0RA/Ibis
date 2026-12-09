@@ -102,15 +102,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Cache LibRaw 0.22.2
+      - name: Cache Linux native dependencies
         uses: actions/cache@v6
         with:
-          path: ${{ runner.temp }}/libraw-cache
-          key: libraw-0.22.2-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('scripts/setup-linux-ci.sh') }}
+          path: ${{ runner.temp }}/linux-native-deps
+          key: linux-native-deps-libraw-0.22.2-libjxl-0.11.2-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('scripts/setup-linux-ci.sh') }}
 
       - name: Install Linux build dependencies
         env:
-          LIBRAW_CACHE_DIR: ${{ runner.temp }}/libraw-cache
+          LIBRAW_CACHE_DIR: ${{ runner.temp }}/linux-native-deps/libraw
+          LIBJXL_CACHE_DIR: ${{ runner.temp }}/linux-native-deps/libjxl
         run: bash scripts/setup-linux-ci.sh
 
       - uses: dtolnay/rust-toolchain@stable
@@ -127,6 +128,10 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --locked
+          if readelf -d target/release/ibis | grep -E '\(NEEDED\).*(libjxl|libhwy)'; then
+            echo "Linux release binary must link libjxl and libhwy statically." >&2
+            exit 1
+          fi
           test "$(target/release/ibis --version)" = "ibis $IBIS_RELEASE_VERSION"
           mkdir -p dist
           cp target/release/ibis dist/ibis-linux-x86_64

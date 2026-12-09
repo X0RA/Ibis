@@ -28,7 +28,7 @@ Cargo's `dev` profile already optimizes the photo decoding crates while keeping 
 
 ## Linux
 
-Linux releases do not bundle shared libraries or external tools. Prebuilt binaries target Ubuntu 24.04 x86_64; other distributions may need a local source build if shared library SONAMEs differ.
+Linux releases do not bundle shared libraries or external tools, except `libjxl` (and Highway), which are linked statically so prebuilt binaries do not depend on a distro-specific `libjxl` SONAME. Prebuilt binaries target Ubuntu 24.04 x86_64; other distributions may need a local source build if other shared library SONAMEs differ.
 
 ### Runtime dependencies
 
@@ -54,7 +54,7 @@ sudo pacman -S base-devel pkgconf
 
 ```sh
 # Runtime packages (enable Universe if needed):
-sudo apt install libmpv2 libheif1 libturbojpeg libjxl0.7 libheif-plugin-libde265 \
+sudo apt install libmpv2 libheif1 libturbojpeg libheif-plugin-libde265 \
   libheif-plugin-aomdec ffmpeg libimage-exiftool-perl libglib2.0-0t64 libsqlite3-0
 # Optional, for USB camera / iPhone import:
 sudo apt install gvfs gvfs-backends usbmuxd

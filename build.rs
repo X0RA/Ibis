@@ -59,107 +59,75 @@ fn main() {
     if !msvc {
         build.std("c++11");
     }
+    let mut pkg_libs = Vec::new();
+    let macos = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
     if msvc {
         let lib = vcpkg::find_package("libraw").expect("Install LibRaw 0.22+ using vcpkg");
         for path in lib.include_paths {
             build.include(path);
         }
-    } else {
-        let macos = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
-        let lib = pkg_config::Config::new()
-            .atleast_version("0.22")
-            .cargo_metadata(!macos)
-            .probe("libraw")
-            .expect("Install LibRaw 0.22+ development files (libraw / libraw-dev)");
-        if macos {
-            // LibRaw's .pc file can request GNU's stdc++ even on macOS.
-            // Preserve its other linker settings; cc links Apple's libc++ below.
-            for path in &lib.link_paths {
-                println!("cargo:rustc-link-search=native={}", path.display());
-            }
-            for name in &lib.libs {
-                if name != "stdc++" {
-                    println!("cargo:rustc-link-lib={name}");
-                }
-            }
-            for path in &lib.framework_paths {
-                println!("cargo:rustc-link-search=framework={}", path.display());
-            }
-            for name in &lib.frameworks {
-                println!("cargo:rustc-link-lib=framework={name}");
-            }
-            for path in &lib.link_files {
-                println!("cargo:rustc-link-arg={}", path.display());
-            }
-            for args in &lib.ld_args {
-                println!("cargo:rustc-link-arg=-Wl,{}", args.join(","));
-            }
-        }
-        for path in lib.include_paths {
-            build.include(path);
-        }
-    }
-    let jpeg_paths = if msvc {
-        let lib = vcpkg::find_package("libjpeg-turbo")
+        let jpeg = vcpkg::find_package("libjpeg-turbo")
             .expect("Install libjpeg-turbo[turbojpeg] using vcpkg");
         assert!(
-            lib.include_paths
+            jpeg.include_paths
                 .iter()
                 .any(|path| path.join("turbojpeg.h").is_file()),
             "libjpeg-turbo is installed without turbojpeg.h; install libjpeg-turbo[turbojpeg] using vcpkg"
         );
-        lib.include_paths
-    } else {
-        pkg_config::Config::new()
-            .probe("libturbojpeg")
-            .expect("Install libjpeg-turbo development files")
-            .include_paths
-    };
-    for path in jpeg_paths {
-        build.include(path);
-    }
-    if msvc {
-        let lib = vcpkg::find_package("libjxl").expect("Install libjxl using vcpkg");
-        for path in lib.include_paths {
+        for path in jpeg.include_paths {
+            build.include(path);
+        }
+        let jxl = vcpkg::find_package("libjxl").expect("Install libjxl using vcpkg");
+        for path in jxl.include_paths {
             build.include(path);
         }
     } else {
-        let macos = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
+        let libraw = pkg_config::Config::new()
+            .atleast_version("0.22")
+            .cargo_metadata(false)
+            .probe("libraw")
+            .expect("Install LibRaw 0.22+ development files (libraw / libraw-dev)");
+        pkg_libs.push(libraw);
+
+        let jpeg = pkg_config::Config::new()
+            .cargo_metadata(false)
+            .probe("libturbojpeg")
+            .expect("Install libjpeg-turbo development files");
+        pkg_libs.push(jpeg);
+
         for pkg in ["libjxl", "libjxl_threads"] {
             let lib = pkg_config::Config::new()
-                .cargo_metadata(!macos)
+                .cargo_metadata(false)
                 .probe(pkg)
                 .unwrap_or_else(|e| {
                     panic!("Install libjxl development files (jpeg-xl / libjxl-dev) for {pkg}: {e}")
                 });
-            if macos {
-                for path in &lib.link_paths {
-                    println!("cargo:rustc-link-search=native={}", path.display());
-                }
-                for name in &lib.libs {
-                    if name != "stdc++" {
-                        println!("cargo:rustc-link-lib={name}");
-                    }
-                }
-                for path in &lib.framework_paths {
-                    println!("cargo:rustc-link-search=framework={}", path.display());
-                }
-                for name in &lib.frameworks {
-                    println!("cargo:rustc-link-lib=framework={name}");
-                }
-                for path in &lib.link_files {
-                    println!("cargo:rustc-link-arg={}", path.display());
-                }
-                for args in &lib.ld_args {
-                    println!("cargo:rustc-link-arg=-Wl,{}", args.join(","));
-                }
-            }
-            for path in lib.include_paths {
+            pkg_libs.push(lib);
+        }
+
+        for lib in &pkg_libs {
+            for path in &lib.include_paths {
                 build.include(path);
+            }
+            for (key, value) in &lib.defines {
+                build.define(key, value.as_deref());
             }
         }
     }
     build.compile("photo_decoders");
+
+    if !msvc {
+        // Emit native library link flags after photo_decoders so static archives
+        // (such as static libjxl on Linux releases) resolve symbols referenced by
+        // photo_decoders under left-to-right linkers.
+        for lib in &pkg_libs {
+            emit_pkg_config_link(lib, macos);
+        }
+        if !macos {
+            println!("cargo:rustc-link-lib=stdc++");
+            println!("cargo:rustc-link-lib=m");
+        }
+    }
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=src/native/macos_afc.c");
@@ -182,5 +150,44 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rustc-link-lib=framework=ImageCaptureCore");
         println!("cargo:rustc-link-lib=framework=UniformTypeIdentifiers");
+    }
+}
+
+fn emit_pkg_config_link(lib: &pkg_config::Library, skip_libstdcxx: bool) {
+    for path in &lib.link_paths {
+        println!("cargo:rustc-link-search=native={}", path.display());
+    }
+    for name in &lib.libs {
+        if skip_libstdcxx && name == "stdc++" {
+            // LibRaw/libjxl .pc files can request GNU's stdc++ even on macOS;
+            // cc::Build::cpp(true) already links Apple's libc++.
+            continue;
+        }
+        if name.starts_with(':') {
+            println!("cargo:rustc-link-arg=-l{name}");
+        } else {
+            let only_static = !skip_libstdcxx
+                && lib.link_paths.iter().any(|dir| {
+                    dir.join(format!("lib{name}.a")).is_file()
+                        && !dir.join(format!("lib{name}.so")).exists()
+                });
+            if only_static {
+                println!("cargo:rustc-link-lib=static={name}");
+            } else {
+                println!("cargo:rustc-link-lib={name}");
+            }
+        }
+    }
+    for path in &lib.framework_paths {
+        println!("cargo:rustc-link-search=framework={}", path.display());
+    }
+    for name in &lib.frameworks {
+        println!("cargo:rustc-link-lib=framework={name}");
+    }
+    for path in &lib.link_files {
+        println!("cargo:rustc-link-arg={}", path.display());
+    }
+    for args in &lib.ld_args {
+        println!("cargo:rustc-link-arg=-Wl,{}", args.join(","));
     }
 }
